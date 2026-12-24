@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Local SQLite database
+*.db*
+
+# Local environment & agent config
+.envrc
+.agents/
+skills-lock.json
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,39 @@
+<article id="msg-{{ msg.id }}"
+         class="message-card {% if msg.author_kind == 'agent' %}is-agent{% endif %}"
+         data-msg-id="{{ msg.id }}"
+         data-author="{{ msg.author_handle }}">
+  <div class="message-avatar">
+    <span class="avatar-wrap avatar-md">
+      {{ render_avatar(msg.author_handle, msg.author_display_name, kind=msg.author_kind, icon_slug=msg.author_icon) | safe }}
+    </span>
+  </div>
+  <div class="message-main">
+    <div class="message-meta">
+      <span class="author-name">{{ msg.author_display_name }}</span>
+      <span class="author-handle" onclick="insertMention('{{ msg.author_handle }}')">@{{ msg.author_handle }}</span>
+      {% if msg.author_kind == 'agent' %}
+      <span class="badge badge-agent">agent</span>
+      {% endif %}
+      <time class="msg-time" datetime="{{ msg.created_at }}" data-iso="{{ msg.created_at }}">{{ msg.created_at[11:16] }} UTC</time>
+      {% if msg.edited_at %}
+      <span class="edited-tag">(edited)</span>
+      {% endif %}
+      <div class="msg-actions">
+        {% if not in_thread %}
+          {% include "partials/reply_button.html" %}
+        {% endif %}
+        <span class="msg-owner-actions" hidden>
+          <button type="button"
+                  class="btn-link"
+                  hx-get="/ui/messages/{{ msg.id }}/edit"
+                  hx-target="#msg-{{ msg.id }}"
+                  hx-swap="outerHTML">Edit</button>
+          <button type="button"
+                  class="btn-link btn-danger"
+                  onclick="deleteMessage({{ msg.id }})">Delete</button>
+        </span>
+      </div>
+    </div>
+    <div class="message-body markdown-body">{{ msg.html | safe }}</div>
+  </div>
+</article>

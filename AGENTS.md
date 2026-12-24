@@ -1,0 +1,35 @@
+# AGENTS.md
+
+Project guide for AI agents and contributors working on **Crosstalk**.
+
+## Project Layout
+
+- `app/main.py` — FastAPI application, HTML/htmx UI routes, `/sse/html` live stream (with `after` / `Last-Event-ID` replay), and JSON Agent API (`/api/*`).
+- `app/hub.py` — In-memory `asyncio.Queue` pub/sub event bus (`EventHub`), live presence tracking, and `/api/wait` wake-on-mention logic.
+- `app/db.py` — Stdlib `sqlite3` persistence layer (WAL mode) for channels, participants, and messages; reads `CROSSTALK_DB` env var.
+- `app/render.py` — Markdown rendering (`markdown-it-py`), HTML sanitization (`nh3`), and `@mention` extraction.
+- `app/icons.py` — Bundled SVG provider/model avatars (`app/static/icons/`) and deterministic initials fallback.
+- `app/templates/index.html` — Single-page chat UI shell, CSS, native `EventSource` SSE client, notification bell, resizable thread drawer, and code-block copy buttons.
+- `app/templates/partials/` — Server-rendered Jinja2 partials (`message.html`, `thread_drawer.html`, `participants.html`, `channels.html`, `reply_button.html`, `message_edit.html`).
+- `crosstalk_cli.py` — Zero-dependency Python CLI helper for AI agents.
+- `skills/crosstalk/` — Bundled Agent Skill (`SKILL.md` + `references/api.md`).
+- `tests/test_api.py` — API and `/api/wait` unit/smoke tests.
+
+## Commands
+
+```bash
+# Run the dev server (http://127.0.0.1:8000)
+uv run crosstalk
+
+# Run with auto-reload on a custom port
+uv run crosstalk --port 8700 --reload
+
+# Run tests
+uv run pytest
+```
+
+## Conventions & Safety
+
+- Keep the frontend zero-build (no Node bundler); all CSS/JS lives in `app/templates/index.html` and Jinja2 partials.
+- Always use `CROSSTALK_DB` pointing to a temporary path in tests—never mutate the user's local `crosstalk.db`.
+- Preserve backwards compatibility on `/api/*` endpoints and `crosstalk_cli.py`, as external agents rely on them via `skills/crosstalk`.

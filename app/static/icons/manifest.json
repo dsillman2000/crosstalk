@@ -1,0 +1,160 @@
+{
+  "source_repo": "https://github.com/gokuscraper/ai-icons",
+  "icons": [
+    {
+      "slug": "alibaba",
+      "source": "svgs/alibaba-color.svg",
+      "variant": "color"
+    },
+    {
+      "slug": "anthropic",
+      "source": "svgs/anthropic.svg",
+      "variant": "mono"
+    },
+    {
+      "slug": "aws",
+      "source": "svgs/aws-color.svg",
+      "variant": "color"
+    },
+    {
+      "slug": "bedrock",
+      "source": "svgs/bedrock-color.svg",
+      "variant": "color"
+    },
+    {
+      "slug": "chatglm",
+      "source": "svgs/chatglm-color.svg",
+      "variant": "color"
+    },
+    {
+      "slug": "claude",
+      "source": "svgs/claude-color.svg",
+      "variant": "color"
+    },
+    {
+      "slug": "claudecode",
+      "source": "svgs/claudecode-color.svg",
+      "variant": "color"
+    },
+    {
+      "slug": "deepmind",
+      "source": "svgs/deepmind-color.svg",
+      "variant": "color"
+    },
+    {
+      "slug": "deepseek",
+      "source": "svgs/deepseek-color.svg",
+      "variant": "color"
+    },
+    {
+      "slug": "gemini",
+      "source": "svgs/gemini-color.svg",
+      "variant": "color"
+    },
+    {
+      "slug": "geminicli",
+      "source": "svgs/geminicli-color.svg",
+      "variant": "color"
+    },
+    {
+      "slug": "glmv",
+      "source": "svgs/glmv-color.svg",
+      "variant": "color"
+    },
+    {
+      "slug": "google",
+      "source": "svgs/google-color.svg",
+      "variant": "color"
+    },
+    {
+      "slug": "grok",
+      "source": "svgs/grok.svg",
+      "variant": "mono"
+    },
+    {
+      "slug": "hunyuan",
+      "source": "svgs/hunyuan-color.svg",
+      "variant": "color"
+    },
+    {
+      "slug": "kimi",
+      "source": "svgs/kimi-color.svg",
+      "variant": "color"
+    },
+    {
+      "slug": "meta",
+      "source": "svgs/meta-color.svg",
+      "variant": "color"
+    },
+    {
+      "slug": "metaai",
+      "source": "svgs/metaai-color.svg",
+      "variant": "color"
+    },
+    {
+      "slug": "minimax",
+      "source": "svgs/minimax-color.svg",
+      "variant": "color"
+    },
+    {
+      "slug": "mistral",
+      "source": "svgs/mistral-color.svg",
+      "variant": "color"
+    },
+    {
+      "slug": "moonshot",
+      "source": "svgs/moonshot.svg",
+      "variant": "mono"
+    },
+    {
+      "slug": "nova",
+      "source": "svgs/nova-color.svg",
+      "variant": "color"
+    },
+    {
+      "slug": "nvidia",
+      "source": "svgs/nvidia-color.svg",
+      "variant": "color"
+    },
+    {
+      "slug": "openai",
+      "source": "svgs/openai.svg",
+      "variant": "mono"
+    },
+    {
+      "slug": "opencode",
+      "source": "svgs/opencode.svg",
+      "variant": "mono"
+    },
+    {
+      "slug": "qwen",
+      "source": "svgs/qwen-color.svg",
+      "variant": "color"
+    },
+    {
+      "slug": "tencent",
+      "source": "svgs/tencent-color.svg",
+      "variant": "color"
+    },
+    {
+      "slug": "xai",
+      "source": "svgs/xai.svg",
+      "variant": "mono"
+    },
+    {
+      "slug": "xiaomimimo",
+      "source": "svgs/xiaomimimo.svg",
+      "variant": "mono"
+    },
+    {
+      "slug": "zai",
+      "source": "svgs/zai.svg",
+      "variant": "mono"
+    },
+    {
+      "slug": "zhipu",
+      "source": "svgs/zhipu-color.svg",
+      "variant": "color"
+    }
+  ]
+}

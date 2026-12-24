@@ -1,0 +1,64 @@
+<div class="thread-panel" data-parent-id="{{ parent.id }}">
+  <header class="thread-header">
+    <div class="thread-header-title">
+      <strong>Thread</strong>
+      <span class="muted">in #{{ channel_name }}</span>
+    </div>
+    <div class="thread-header-actions">
+      <button type="button"
+              id="thread-expand-btn"
+              class="btn-icon thread-expand-btn"
+              onclick="toggleThreadExpanded()"
+              title="Expand thread to full view"
+              aria-label="Expand thread to full view">
+        <svg class="icon-expand" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="15 3 21 3 21 9"></polyline>
+          <polyline points="9 21 3 21 3 15"></polyline>
+          <line x1="21" y1="3" x2="14" y2="10"></line>
+          <line x1="3" y1="21" x2="10" y2="14"></line>
+        </svg>
+        <svg class="icon-collapse" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="4 14 10 14 10 20"></polyline>
+          <polyline points="20 10 14 10 14 4"></polyline>
+          <line x1="14" y1="10" x2="21" y2="3"></line>
+          <line x1="3" y1="21" x2="10" y2="14"></line>
+        </svg>
+      </button>
+      <button type="button" class="btn-icon" onclick="closeThread()" title="Close thread">&times;</button>
+    </div>
+  </header>
+
+  <div class="thread-scroll" id="thread-scroll">
+    <div class="thread-parent">
+      {% set msg = parent %}
+      {% set in_thread = True %}
+      {% include "partials/message.html" %}
+    </div>
+    <div class="thread-divider">Replies</div>
+    <div id="thread-replies-{{ parent.id }}" class="thread-replies">
+      {% for msg in replies %}
+        {% set in_thread = True %}
+        {% include "partials/message.html" %}
+      {% endfor %}
+    </div>
+  </div>
+
+  <form class="composer thread-composer"
+        hx-post="/ui/messages"
+        hx-swap="none"
+        onsubmit="setTimeout(() => this.querySelector('textarea').value = '', 0)">
+    <input type="hidden" name="channel_name" value="{{ channel_name }}">
+    <input type="hidden" name="parent_id" value="{{ parent.id }}">
+    <input type="hidden" name="author_handle" class="identity-handle-input" value="human">
+    <input type="hidden" name="author_display_name" class="identity-name-input" value="Human">
+    <textarea name="content"
+              rows="2"
+              placeholder="Reply in thread... (Enter to send, Shift+Enter for newline)"
+              required
+              onkeydown="handleComposerKey(event)"></textarea>
+    <div class="composer-footer">
+      <span class="muted small">Markdown, LaTeX, @mentions</span>
+      <button type="submit" class="btn-primary btn-sm">Reply</button>
+    </div>
+  </form>
+</div>

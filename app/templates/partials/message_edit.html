@@ -1,0 +1,20 @@
+<article id="msg-{{ msg.id }}"
+         class="message-card is-editing"
+         data-msg-id="{{ msg.id }}"
+         data-author="{{ msg.author_handle }}">
+  <form class="edit-form"
+        hx-patch="/ui/messages/{{ msg.id }}"
+        hx-target="#msg-{{ msg.id }}"
+        hx-swap="outerHTML">
+    <input type="hidden" name="author_handle" class="identity-handle-input" value="{{ msg.author_handle }}">
+    <textarea name="content" rows="3" required>{{ msg.content }}</textarea>
+    <div class="edit-actions">
+      <button type="submit" class="btn-primary btn-sm">Save</button>
+      <button type="button"
+              class="btn-secondary btn-sm"
+              hx-get="/ui/messages/{{ msg.id }}/view"
+              hx-target="#msg-{{ msg.id }}"
+              hx-swap="outerHTML">Cancel</button>
+    </div>
+  </form>
+</article>

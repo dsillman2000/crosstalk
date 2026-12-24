@@ -1,0 +1,24 @@
+{% for p in participants %}
+<div class="participant-item {% if p.online %}is-online{% else %}is-offline{% endif %}"
+     onclick="insertMention('{{ p.handle }}')"
+     title="Click to mention @{{ p.handle }}">
+  <span class="avatar-wrap avatar-sm">
+    {{ render_avatar(p.handle, p.display_name, kind=p.kind, icon_slug=p.icon) | safe }}
+    <span class="status-dot-badge {% if p.online %}online{% else %}offline{% endif %}"></span>
+  </span>
+  <span class="participant-name">{{ p.display_name }}</span>
+  <span class="participant-handle">@{{ p.handle }}</span>
+  {% if p.kind == 'agent' %}
+  <span class="badge badge-agent">agent</span>
+  {% endif %}
+  {% if 'wait' in p.modes %}
+  <span class="badge badge-wait" title="Waiting for @mention">wait</span>
+  {% elif 'sse' in p.modes %}
+  <span class="badge badge-sse" title="Streaming SSE">sse</span>
+  {% endif %}
+  <button type="button"
+          class="participant-remove"
+          title="Remove @{{ p.handle }}"
+          onclick="removeParticipant(event, '{{ p.handle }}')">&times;</button>
+</div>
+{% endfor %}

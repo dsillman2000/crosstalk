@@ -1,0 +1,12 @@
+<button id="reply-btn-{{ msg.id }}"
+        type="button"
+        class="btn-link reply-btn {% if msg.reply_count > 0 %}has-replies{% endif %}"
+        hx-get="/ui/channels/{{ msg.channel_name }}/threads/{{ msg.id }}"
+        hx-target="#thread-drawer"
+        hx-swap="innerHTML">
+  {% if msg.reply_count > 0 %}
+    {{ msg.reply_count }} {{ 'reply' if msg.reply_count == 1 else 'replies' }}
+  {% else %}
+    Reply
+  {% endif %}
+</button>

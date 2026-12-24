@@ -1,0 +1,509 @@
+"""SQLite persistence layer for Crosstalk (stdlib sqlite3, WAL mode)."""
+
+from __future__ import annotations
+
+import os
+import re
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from app import icons
+
+DEFAULT_DB_PATH = Path(os.environ.get("CROSSTALK_DB", "crosstalk.db"))
+_UNSET = object()
+
+HANDLE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$")
+CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+
+def utcnow() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def normalize_handle(raw: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "-", raw.strip().lstrip("@")).strip("-_")
+    if not cleaned:
+        raise ValueError("Handle cannot be empty")
+    cleaned = cleaned[:32]
+    if not HANDLE_RE.match(cleaned):
+        raise ValueError(f"Invalid handle: {raw!r}")
+    return cleaned.lower()
+
+
+def normalize_channel(raw: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9_-]+", "-", raw.strip().lstrip("#").lower()).strip("-_")
+    if not cleaned or not CHANNEL_RE.match(cleaned):
+        raise ValueError(f"Invalid channel name: {raw!r}")
+    return cleaned[:32]
+
+
+def get_db_path() -> Path:
+    return Path(os.environ.get("CROSSTALK_DB", str(DEFAULT_DB_PATH)))
+
+
+@contextmanager
+def connect() -> Iterator[sqlite3.Connection]:
+    path = get_db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=15.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
+    with connect() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS channels (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS participants (
+                handle TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK(kind IN ('human', 'agent')),
+                icon TEXT,
+                created_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+                parent_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,
+                author_handle TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                edited_at TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_messages_channel_parent_id
+                ON messages(channel_id, parent_id, id);
+            CREATE INDEX IF NOT EXISTS idx_messages_parent_id
+                ON messages(parent_id, id);
+            """
+        )
+
+        # Migrate existing DBs missing participants.icon column
+        p_cols = {row["name"] for row in conn.execute("PRAGMA table_info(participants)").fetchall()}
+        if "icon" not in p_cols:
+            conn.execute("ALTER TABLE participants ADD COLUMN icon TEXT;")
+
+        # Migrate existing DBs where messages.author_handle had a FK to participants(handle)
+        fks = conn.execute("PRAGMA foreign_key_list(messages)").fetchall()
+        if any(fk["table"] == "participants" for fk in fks):
+            conn.execute("PRAGMA foreign_keys=OFF;")
+            conn.executescript(
+                """
+                CREATE TABLE messages_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+                    parent_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,
+                    author_handle TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    edited_at TEXT
+                );
+                INSERT INTO messages_new (id, channel_id, parent_id, author_handle, content, created_at, edited_at)
+                SELECT id, channel_id, parent_id, author_handle, content, created_at, edited_at FROM messages;
+                DROP TABLE messages;
+                ALTER TABLE messages_new RENAME TO messages;
+                CREATE INDEX IF NOT EXISTS idx_messages_channel_parent_id
+                    ON messages(channel_id, parent_id, id);
+                CREATE INDEX IF NOT EXISTS idx_messages_parent_id
+                    ON messages(parent_id, id);
+                """
+            )
+            conn.execute("PRAGMA foreign_keys=ON;")
+
+        # Auto-seed #general on first startup (no default agent participant)
+        existing = conn.execute("SELECT id FROM channels WHERE name = 'general'").fetchone()
+        if existing is None:
+            now = utcnow()
+            conn.execute(
+                "INSERT INTO channels (name, description, created_at) VALUES (?, ?, ?)",
+                ("general", "Default room for humans and agents", now),
+            )
+
+
+def list_channels() -> list[dict[str, Any]]:
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT c.id, c.name, c.description, c.created_at,
+                   COUNT(m.id) AS message_count
+            FROM channels c
+            LEFT JOIN messages m ON m.channel_id = c.id AND m.parent_id IS NULL
+            GROUP BY c.id
+            ORDER BY CASE WHEN c.name = 'general' THEN 0 ELSE 1 END, c.name ASC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_channel(name: str) -> dict[str, Any] | None:
+    norm = normalize_channel(name)
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT id, name, description, created_at FROM channels WHERE name = ?",
+            (norm,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def create_channel(name: str, description: str = "") -> tuple[dict[str, Any], bool]:
+    norm = normalize_channel(name)
+    now = utcnow()
+    with connect() as conn:
+        existing = conn.execute(
+            "SELECT id, name, description, created_at FROM channels WHERE name = ?",
+            (norm,),
+        ).fetchone()
+        if existing:
+            return dict(existing), False
+        cur = conn.execute(
+            "INSERT INTO channels (name, description, created_at) VALUES (?, ?, ?)",
+            (norm, description.strip(), now),
+        )
+        row = conn.execute(
+            "SELECT id, name, description, created_at FROM channels WHERE id = ?",
+            (cur.lastrowid,),
+        ).fetchone()
+        return dict(row), True
+
+
+def _validate_icon(kind: str, icon: Any) -> str | None:
+    if icon is _UNSET or icon is None:
+        return None
+    slug = icons.normalize_icon_slug(icon)
+    if slug is None:
+        return None
+    if kind != "agent":
+        raise ValueError("Only agents can select a custom icon")
+    if not icons.is_valid_icon(slug):
+        raise ValueError(f"Unknown icon slug {slug!r}. Check GET /api/icons for available slugs.")
+    return slug
+
+
+def upsert_participant(
+    handle: str,
+    display_name: str | None = None,
+    kind: str = "human",
+    icon: Any = _UNSET,
+) -> dict[str, Any]:
+    norm = normalize_handle(handle)
+    if kind not in ("human", "agent"):
+        raise ValueError("kind must be 'human' or 'agent'")
+    validated_icon = _validate_icon(kind, icon) if icon is not _UNSET else _UNSET
+    now = utcnow()
+    with connect() as conn:
+        existing = conn.execute(
+            "SELECT handle, display_name, kind, icon, created_at, last_seen_at FROM participants WHERE handle = ?",
+            (norm,),
+        ).fetchone()
+        if existing:
+            new_name = display_name.strip() if display_name and display_name.strip() else existing["display_name"]
+            if kind == "human":
+                new_icon = None
+            elif validated_icon is _UNSET:
+                new_icon = existing["icon"]
+            else:
+                new_icon = validated_icon
+            conn.execute(
+                "UPDATE participants SET display_name = ?, kind = ?, icon = ?, last_seen_at = ? WHERE handle = ?",
+                (new_name, kind, new_icon, now, norm),
+            )
+        else:
+            final_name = display_name.strip() if display_name and display_name.strip() else norm
+            final_icon = None if (kind == "human" or validated_icon is _UNSET) else validated_icon
+            conn.execute(
+                """
+                INSERT INTO participants (handle, display_name, kind, icon, created_at, last_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (norm, final_name, kind, final_icon, now, now),
+            )
+        row = conn.execute(
+            "SELECT handle, display_name, kind, icon, created_at, last_seen_at FROM participants WHERE handle = ?",
+            (norm,),
+        ).fetchone()
+        return dict(row)
+
+
+def rename_participant(
+    old_handle: str,
+    new_handle: str,
+    display_name: str | None = None,
+    kind: str = "human",
+) -> dict[str, Any]:
+    norm_old = normalize_handle(old_handle)
+    norm_new = normalize_handle(new_handle)
+    if kind not in ("human", "agent"):
+        raise ValueError("kind must be 'human' or 'agent'")
+    now = utcnow()
+    final_name = display_name.strip() if display_name and display_name.strip() else norm_new
+
+    with connect() as conn:
+        existing_old = conn.execute(
+            "SELECT icon FROM participants WHERE handle = ?",
+            (norm_old,),
+        ).fetchone()
+        carried_icon = None if kind == "human" else (existing_old["icon"] if existing_old else None)
+
+        existing_new = conn.execute(
+            "SELECT handle, icon FROM participants WHERE handle = ?",
+            (norm_new,),
+        ).fetchone()
+        if existing_new:
+            final_icon = None if kind == "human" else (existing_new["icon"] or carried_icon)
+            conn.execute(
+                "UPDATE participants SET display_name = ?, kind = ?, icon = ?, last_seen_at = ? WHERE handle = ?",
+                (final_name, kind, final_icon, now, norm_new),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO participants (handle, display_name, kind, icon, created_at, last_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (norm_new, final_name, kind, carried_icon, now, now),
+            )
+
+        if norm_old != norm_new:
+            conn.execute(
+                "UPDATE messages SET author_handle = ? WHERE author_handle = ?",
+                (norm_new, norm_old),
+            )
+            conn.execute("DELETE FROM participants WHERE handle = ?", (norm_old,))
+
+        row = conn.execute(
+            "SELECT handle, display_name, kind, icon, created_at, last_seen_at FROM participants WHERE handle = ?",
+            (norm_new,),
+        ).fetchone()
+        return dict(row)
+
+
+def delete_participant(handle: str) -> bool:
+    norm = normalize_handle(handle)
+    with connect() as conn:
+        cur = conn.execute("DELETE FROM participants WHERE handle = ?", (norm,))
+        return cur.rowcount > 0
+
+
+def list_participants() -> list[dict[str, Any]]:
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT handle, display_name, kind, icon, created_at, last_seen_at
+            FROM participants
+            ORDER BY CASE WHEN kind = 'agent' THEN 0 ELSE 1 END, handle ASC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def _message_select_sql(where_clause: str, order_clause: str = "ORDER BY m.id ASC", limit_clause: str = "") -> str:
+    return f"""
+        SELECT
+            m.id,
+            m.channel_id,
+            c.name AS channel_name,
+            m.parent_id,
+            m.author_handle,
+            COALESCE(p.display_name, m.author_handle) AS author_display_name,
+            COALESCE(p.kind, 'human') AS author_kind,
+            p.icon AS author_icon,
+            m.content,
+            m.created_at,
+            m.edited_at,
+            (SELECT COUNT(*) FROM messages r WHERE r.parent_id = m.id) AS reply_count
+        FROM messages m
+        JOIN channels c ON c.id = m.channel_id
+        LEFT JOIN participants p ON p.handle = m.author_handle
+        {where_clause}
+        {order_clause}
+        {limit_clause}
+    """
+
+
+def get_message(message_id: int) -> dict[str, Any] | None:
+    with connect() as conn:
+        row = conn.execute(_message_select_sql("WHERE m.id = ?"), (message_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def get_latest_message_id(channel_name: str) -> int:
+    norm = normalize_channel(channel_name)
+    with connect() as conn:
+        row = conn.execute(
+            """
+            SELECT COALESCE(MAX(m.id), 0) AS max_id
+            FROM messages m
+            JOIN channels c ON c.id = m.channel_id
+            WHERE c.name = ?
+            """,
+            (norm,),
+        ).fetchone()
+        return int(row["max_id"]) if row else 0
+
+
+def list_messages(
+    channel_name: str,
+    *,
+    after: int | None = None,
+    parent_id: int | None = None,
+    include_replies: bool = False,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    norm = normalize_channel(channel_name)
+    limit = max(1, min(limit, 500))
+    clauses = ["c.name = ?"]
+    params: list[Any] = [norm]
+
+    if after is not None:
+        clauses.append("m.id > ?")
+        params.append(after)
+
+    if parent_id is not None:
+        clauses.append("m.parent_id = ?")
+        params.append(parent_id)
+    elif not include_replies:
+        clauses.append("m.parent_id IS NULL")
+
+    where_sql = "WHERE " + " AND ".join(clauses)
+    with connect() as conn:
+        if after is not None:
+            sql = _message_select_sql(where_sql, "ORDER BY m.id ASC", "LIMIT ?")
+            rows = conn.execute(sql, (*params, limit)).fetchall()
+            return [dict(r) for r in rows]
+        else:
+            # Fetch the latest `limit` messages, then return in ascending chronological order
+            sql = _message_select_sql(where_sql, "ORDER BY m.id DESC", "LIMIT ?")
+            rows = conn.execute(sql, (*params, limit)).fetchall()
+            return [dict(r) for r in reversed(rows)]
+
+
+def create_message(
+    channel_name: str,
+    author_handle: str,
+    content: str,
+    *,
+    parent_id: int | None = None,
+    author_display_name: str | None = None,
+    author_kind: str = "human",
+    author_icon: Any = _UNSET,
+) -> dict[str, Any]:
+    text = content.strip()
+    if not text:
+        raise ValueError("Message content cannot be empty")
+    norm_channel = normalize_channel(channel_name)
+    norm_handle = normalize_handle(author_handle)
+    validated_icon = _validate_icon(author_kind, author_icon) if author_icon is not _UNSET else _UNSET
+    now = utcnow()
+
+    with connect() as conn:
+        ch = conn.execute("SELECT id FROM channels WHERE name = ?", (norm_channel,)).fetchone()
+        if ch is None:
+            raise KeyError(f"Channel #{norm_channel} not found")
+        channel_id = ch["id"]
+
+        if parent_id is not None:
+            parent = conn.execute(
+                "SELECT id, channel_id, parent_id FROM messages WHERE id = ?",
+                (parent_id,),
+            ).fetchone()
+            if parent is None:
+                raise KeyError(f"Parent message {parent_id} not found")
+            if parent["channel_id"] != channel_id:
+                raise ValueError("Parent message belongs to a different channel")
+            # Flatten nested replies onto the root parent message
+            if parent["parent_id"] is not None:
+                parent_id = parent["parent_id"]
+
+        existing_p = conn.execute(
+            "SELECT handle, display_name, kind, icon FROM participants WHERE handle = ?",
+            (norm_handle,),
+        ).fetchone()
+        if existing_p is None:
+            disp = author_display_name.strip() if author_display_name and author_display_name.strip() else norm_handle
+            final_icon = None if (author_kind == "human" or validated_icon is _UNSET) else validated_icon
+            conn.execute(
+                """
+                INSERT INTO participants (handle, display_name, kind, icon, created_at, last_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (norm_handle, disp, author_kind, final_icon, now, now),
+            )
+        else:
+            disp = author_display_name.strip() if author_display_name and author_display_name.strip() else existing_p["display_name"]
+            if existing_p["kind"] == "human":
+                final_icon = None
+            elif validated_icon is _UNSET:
+                final_icon = existing_p["icon"]
+            else:
+                final_icon = validated_icon
+            conn.execute(
+                "UPDATE participants SET display_name = ?, icon = ?, last_seen_at = ? WHERE handle = ?",
+                (disp, final_icon, now, norm_handle),
+            )
+
+        cur = conn.execute(
+            """
+            INSERT INTO messages (channel_id, parent_id, author_handle, content, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (channel_id, parent_id, norm_handle, text, now),
+        )
+        row = conn.execute(_message_select_sql("WHERE m.id = ?"), (cur.lastrowid,)).fetchone()
+        return dict(row)
+
+
+def update_message(message_id: int, author_handle: str, content: str) -> dict[str, Any]:
+    text = content.strip()
+    if not text:
+        raise ValueError("Message content cannot be empty")
+    norm_handle = normalize_handle(author_handle)
+    now = utcnow()
+    with connect() as conn:
+        existing = conn.execute(
+            "SELECT id, author_handle FROM messages WHERE id = ?",
+            (message_id,),
+        ).fetchone()
+        if existing is None:
+            raise KeyError(f"Message {message_id} not found")
+        if existing["author_handle"] != norm_handle:
+            raise PermissionError("You can only edit your own messages")
+        conn.execute(
+            "UPDATE messages SET content = ?, edited_at = ? WHERE id = ?",
+            (text, now, message_id),
+        )
+        row = conn.execute(_message_select_sql("WHERE m.id = ?"), (message_id,)).fetchone()
+        return dict(row)
+
+
+def delete_message(message_id: int, author_handle: str) -> dict[str, Any]:
+    norm_handle = normalize_handle(author_handle)
+    with connect() as conn:
+        existing = conn.execute(_message_select_sql("WHERE m.id = ?"), (message_id,)).fetchone()
+        if existing is None:
+            raise KeyError(f"Message {message_id} not found")
+        if existing["author_handle"] != norm_handle:
+            raise PermissionError("You can only delete your own messages")
+        deleted = dict(existing)
+        conn.execute("DELETE FROM messages WHERE id = ?", (message_id,))
+        return deleted
