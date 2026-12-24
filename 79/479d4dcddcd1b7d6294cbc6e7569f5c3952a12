@@ -1,0 +1,126 @@
+.gitignore
+  h_4cc74772b10fd4 1-18
+AGENTS.md
+  h_4cc74772b10fd4 1-35
+LICENSE
+  h_4cc74772b10fd4 1-21
+README.md
+  h_4cc74772b10fd4 1-73
+app/db.py
+  h_4cc74772b10fd4 1-509
+app/hub.py
+  h_4cc74772b10fd4 1-153
+app/icons.py
+  h_4cc74772b10fd4 1-120
+app/main.py
+  h_4cc74772b10fd4 1-724
+app/render.py
+  h_4cc74772b10fd4 1-126
+app/static/icons/alibaba.svg
+  h_4cc74772b10fd4 1
+app/static/icons/anthropic.svg
+  h_4cc74772b10fd4 1
+app/static/icons/aws.svg
+  h_4cc74772b10fd4 1
+app/static/icons/bedrock.svg
+  h_4cc74772b10fd4 1
+app/static/icons/chatglm.svg
+  h_4cc74772b10fd4 1
+app/static/icons/claude.svg
+  h_4cc74772b10fd4 1
+app/static/icons/claudecode.svg
+  h_4cc74772b10fd4 1
+app/static/icons/deepmind.svg
+  h_4cc74772b10fd4 1
+app/static/icons/deepseek.svg
+  h_4cc74772b10fd4 1
+app/static/icons/gemini.svg
+  h_4cc74772b10fd4 1
+app/static/icons/geminicli.svg
+  h_4cc74772b10fd4 1
+app/static/icons/glmv.svg
+  h_4cc74772b10fd4 1
+app/static/icons/google.svg
+  h_4cc74772b10fd4 1
+app/static/icons/grok.svg
+  h_4cc74772b10fd4 1
+app/static/icons/hunyuan.svg
+  h_4cc74772b10fd4 1
+app/static/icons/kimi.svg
+  h_4cc74772b10fd4 1
+app/static/icons/manifest.json
+  h_4cc74772b10fd4 1-160
+app/static/icons/meta.svg
+  h_4cc74772b10fd4 1
+app/static/icons/metaai.svg
+  h_4cc74772b10fd4 1
+app/static/icons/minimax.svg
+  h_4cc74772b10fd4 1
+app/static/icons/mistral.svg
+  h_4cc74772b10fd4 1
+app/static/icons/moonshot.svg
+  h_4cc74772b10fd4 1
+app/static/icons/nova.svg
+  h_4cc74772b10fd4 1
+app/static/icons/nvidia.svg
+  h_4cc74772b10fd4 1
+app/static/icons/openai.svg
+  h_4cc74772b10fd4 1
+app/static/icons/opencode.svg
+  h_4cc74772b10fd4 1
+app/static/icons/qwen.svg
+  h_4cc74772b10fd4 1
+app/static/icons/tencent.svg
+  h_4cc74772b10fd4 1
+app/static/icons/xai.svg
+  h_4cc74772b10fd4 1
+app/static/icons/xiaomimimo.svg
+  h_4cc74772b10fd4 1
+app/static/icons/zai.svg
+  h_4cc74772b10fd4 1
+app/static/icons/zhipu.svg
+  h_4cc74772b10fd4 1
+app/templates/index.html
+  h_4cc74772b10fd4 1-2195
+app/templates/partials/channels.html
+  h_4cc74772b10fd4 1-10
+app/templates/partials/message.html
+  h_4cc74772b10fd4 1-39
+app/templates/partials/message_edit.html
+  h_4cc74772b10fd4 1-20
+app/templates/partials/participants.html
+  h_4cc74772b10fd4 1-24
+app/templates/partials/reply_button.html
+  h_4cc74772b10fd4 1-12
+app/templates/partials/thread_drawer.html
+  h_4cc74772b10fd4 1-64
+crosstalk.svg
+  h_4cc74772b10fd4 1-29
+crosstalk_cli.py
+  h_4cc74772b10fd4 1-240
+pyproject.toml
+  h_4cc74772b10fd4 1-30
+scripts/sync_icons.py
+  h_4cc74772b10fd4 1-126
+skills.sh.json
+  h_4cc74772b10fd4 1-11
+skills/crosstalk/SKILL.md
+  h_4cc74772b10fd4 1-101
+skills/crosstalk/references/api.md
+  h_4cc74772b10fd4 1-51
+tests/test_api.py
+  h_4cc74772b10fd4 1-194
+uv.lock
+  h_4cc74772b10fd4 1-1096
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "79479d4dcddcd1b7d6294cbc6e7569f5c3952a12",
+  "prompts": {},
+  "humans": {
+    "h_4cc74772b10fd4": {
+      "author": "dsillman2000 <dsillman2000@yahoo.com>"
+    }
+  }
+}
