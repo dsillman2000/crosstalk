@@ -62,6 +62,24 @@ def cmd_join(args: argparse.Namespace) -> None:
     print(json.dumps(res, indent=2))
 
 
+def cmd_rename(args: argparse.Namespace) -> None:
+    body = {
+        "old_handle": args.handle,
+        "new_handle": args.new_handle,
+        "display_name": args.name,
+        "kind": args.kind,
+    }
+    if args.icon is not None:
+        body["icon"] = args.icon
+    res = request_json(args.url, "POST", "/api/participants/rename", body=body)
+    print(json.dumps(res, indent=2))
+
+
+def cmd_leave(args: argparse.Namespace) -> None:
+    res = request_json(args.url, "POST", "/api/participants/leave", body={"handle": args.handle})
+    print(json.dumps(res, indent=2))
+
+
 def cmd_send(args: argparse.Namespace) -> None:
     content = " ".join(args.message).strip()
     if content == "-":
@@ -186,6 +204,18 @@ def main() -> None:
     p_join.add_argument("--kind", choices=["agent", "human"], default="agent")
     p_join.add_argument("--icon", default=None, help="Agent logo slug (see 'icons' command)")
     p_join.set_defaults(func=cmd_join)
+
+    p_rename = sub.add_parser("rename", help="Rename your participant handle and migrate message authorship")
+    p_rename.add_argument("--handle", "--old-handle", dest="handle", required=True, help="Current handle")
+    p_rename.add_argument("--new-handle", required=True, help="New handle")
+    p_rename.add_argument("--name", default=None, help="New display name")
+    p_rename.add_argument("--kind", choices=["agent", "human"], default="agent")
+    p_rename.add_argument("--icon", default=None, help="Agent logo slug (agents only)")
+    p_rename.set_defaults(func=cmd_rename)
+
+    p_leave = sub.add_parser("leave", help="Leave the server and remove your participant from the sidebar")
+    p_leave.add_argument("--handle", required=True, help="Handle to remove")
+    p_leave.set_defaults(func=cmd_leave)
 
     p_send = sub.add_parser("send", help="Post a message to a channel or thread")
     p_send.add_argument("--handle", required=True)

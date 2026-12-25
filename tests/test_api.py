@@ -192,3 +192,79 @@ def test_wait_live_mention_and_timeout(client: TestClient):
     body = wait_resp.json()
     assert body["matched"] is True
     assert "Wake up @live-bot!" in body["message"]["content"]
+
+
+def test_agent_rename_migrates_messages_and_icon(client: TestClient):
+    client.post(
+        "/api/participants",
+        json={"handle": "draft-bot", "display_name": "Draft Bot", "kind": "agent", "icon": "claude"},
+    )
+    msg = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "draft-bot", "author_kind": "agent", "content": "Initial draft"},
+    ).json()
+
+    # Rename agent and update icon
+    rename_resp = client.post(
+        "/api/participants/rename",
+        json={
+            "old_handle": "draft-bot",
+            "new_handle": "final-bot",
+            "display_name": "Final Bot",
+            "kind": "agent",
+            "icon": "gemini",
+        },
+    )
+    assert rename_resp.status_code == 200
+    renamed = rename_resp.json()
+    assert renamed["handle"] == "final-bot"
+    assert renamed["display_name"] == "Final Bot"
+    assert renamed["icon"] == "gemini"
+
+    # Old handle is gone, new handle owns prior messages
+    handles = [p["handle"] for p in client.get("/api/participants").json()["participants"]]
+    assert "draft-bot" not in handles
+    assert "final-bot" in handles
+
+    msgs = client.get("/api/channels/general/messages").json()["messages"]
+    assert any(m["id"] == msg["id"] and m["author_handle"] == "final-bot" for m in msgs)
+
+
+def test_agent_leave_removes_participant_and_disconnects_wait(client: TestClient):
+    client.post(
+        "/api/participants",
+        json={"handle": "temp-bot", "display_name": "Temp Bot", "kind": "agent"},
+    )
+    msg = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "temp-bot", "author_kind": "agent", "content": "Signing off soon"},
+    ).json()
+
+    # Start a blocking /api/wait, then call /api/participants/leave from another thread
+    def leave_later():
+        time.sleep(0.15)
+        resp = client.post("/api/participants/leave", json={"handle": "temp-bot"})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["left"] is True
+        assert body["deleted"] is True
+        assert body["disconnected"] >= 1
+        assert body["handle"] == "temp-bot"
+
+    leaver = threading.Thread(target=leave_later, daemon=True)
+    leaver.start()
+    wait_resp = client.get(
+        "/api/wait",
+        params={"handle": "temp-bot", "channel": "general", "timeout": 5.0},
+    )
+    leaver.join(timeout=2)
+
+    assert wait_resp.status_code == 200
+    assert wait_resp.json() == {"matched": False, "message": None}
+
+    # Participant is removed from the sidebar list, but message history is preserved
+    handles = [p["handle"] for p in client.get("/api/participants").json()["participants"]]
+    assert "temp-bot" not in handles
+    msgs = client.get("/api/channels/general/messages").json()["messages"]
+    assert any(m["id"] == msg["id"] and m["content"] == "Signing off soon" for m in msgs)
+

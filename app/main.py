@@ -114,7 +114,12 @@ class ParticipantRenameIn(BaseModel):
     old_handle: str
     new_handle: str
     display_name: str | None = None
-    kind: str = Field(default="human", pattern="^(human|agent)$")
+    kind: str = Field(default="agent", pattern="^(human|agent)$")
+    icon: str | None = None
+
+
+class ParticipantLeaveIn(BaseModel):
+    handle: str
 
 
 class ChannelIn(BaseModel):
@@ -308,6 +313,7 @@ async def ui_delete_participant(handle: str):
         db.delete_participant(handle)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    hub.disconnect_handle(handle)
     hub.publish("presence.updated", {"online": hub.presence_snapshot()}, channel=None)
     return HTMLResponse(content="", status_code=200)
 
@@ -510,27 +516,47 @@ async def api_upsert_participant(body: ParticipantIn):
 
 @app.post("/api/participants/rename")
 async def api_rename_participant(body: ParticipantRenameIn):
+    kwargs: dict[str, Any] = {
+        "display_name": body.display_name,
+        "kind": body.kind,
+    }
+    if "icon" in body.model_fields_set:
+        kwargs["icon"] = body.icon
     try:
         p = db.rename_participant(
             body.old_handle,
             body.new_handle,
-            display_name=body.display_name,
-            kind=body.kind,
+            **kwargs,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    hub.rename_handle(body.old_handle, p["handle"], kind=p["kind"])
     hub.publish("presence.updated", {"online": hub.presence_snapshot()}, channel=None)
     return p
+
+
+@app.post("/api/participants/leave")
+async def api_leave_participant(body: ParticipantLeaveIn):
+    try:
+        norm = db.normalize_handle(body.handle)
+        deleted = db.delete_participant(norm)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    disconnected = hub.disconnect_handle(norm)
+    hub.publish("presence.updated", {"online": hub.presence_snapshot()}, channel=None)
+    return {"left": True, "deleted": deleted, "disconnected": disconnected, "handle": norm}
 
 
 @app.delete("/api/participants/{handle}")
 async def api_delete_participant(handle: str):
     try:
-        deleted = db.delete_participant(handle)
+        norm = db.normalize_handle(handle)
+        deleted = db.delete_participant(norm)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    disconnected = hub.disconnect_handle(norm)
     hub.publish("presence.updated", {"online": hub.presence_snapshot()}, channel=None)
-    return {"deleted": deleted, "handle": db.normalize_handle(handle)}
+    return {"deleted": deleted, "disconnected": disconnected, "handle": norm}
 
 
 @app.get("/api/channels")
@@ -667,6 +693,8 @@ async def api_events(
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
                     continue
+                if event["type"] == "participant.left":
+                    break
                 eid = str(event["data"]["id"]) if isinstance(event["data"], dict) and "id" in event["data"] else None
                 yield sse_frame(json.dumps(event["data"]), event=event["type"], event_id=eid)
         finally:

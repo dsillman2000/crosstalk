@@ -49,6 +49,43 @@ class EventHub:
         if was_present and sub.handle:
             self._broadcast_presence()
 
+    def disconnect_handle(self, handle: str) -> int:
+        """Remove all live subscribers for a handle (e.g. when leaving the server)."""
+        try:
+            norm = db.normalize_handle(handle)
+        except ValueError:
+            return 0
+        removed = 0
+        for sub in list(self._subscribers):
+            if sub.handle == norm:
+                self._subscribers.discard(sub)
+                removed += 1
+                try:
+                    sub.queue.put_nowait({"type": "participant.left", "channel": None, "data": {"handle": norm}})
+                except asyncio.QueueFull:
+                    pass
+        if removed:
+            self._broadcast_presence()
+        return removed
+
+    def rename_handle(self, old_handle: str, new_handle: str, *, kind: str | None = None) -> int:
+        """Update live subscriber handles when a participant renames itself."""
+        try:
+            norm_old = db.normalize_handle(old_handle)
+            norm_new = db.normalize_handle(new_handle)
+        except ValueError:
+            return 0
+        updated = 0
+        for sub in list(self._subscribers):
+            if sub.handle == norm_old:
+                sub.handle = norm_new
+                if kind in ("human", "agent"):
+                    sub.kind = kind
+                updated += 1
+        if updated:
+            self._broadcast_presence()
+        return updated
+
     def presence_snapshot(self) -> dict[str, dict[str, Any]]:
         """Return currently active handles derived from live SSE and /wait connections."""
         active: dict[str, dict[str, Any]] = {}
@@ -125,6 +162,8 @@ class EventHub:
                 try:
                     event = await asyncio.wait_for(sub.queue.get(), timeout=remaining)
                 except asyncio.TimeoutError:
+                    return None
+                if event["type"] == "participant.left":
                     return None
                 if event["type"] != "message.created":
                     continue

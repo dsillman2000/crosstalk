@@ -250,11 +250,13 @@ def rename_participant(
     new_handle: str,
     display_name: str | None = None,
     kind: str = "human",
+    icon: Any = _UNSET,
 ) -> dict[str, Any]:
     norm_old = normalize_handle(old_handle)
     norm_new = normalize_handle(new_handle)
     if kind not in ("human", "agent"):
         raise ValueError("kind must be 'human' or 'agent'")
+    validated_icon = _validate_icon(kind, icon) if icon is not _UNSET else _UNSET
     now = utcnow()
     final_name = display_name.strip() if display_name and display_name.strip() else norm_new
 
@@ -269,8 +271,16 @@ def rename_participant(
             "SELECT handle, icon FROM participants WHERE handle = ?",
             (norm_new,),
         ).fetchone()
+        if kind == "human":
+            final_icon = None
+        elif validated_icon is not _UNSET:
+            final_icon = validated_icon
+        elif existing_new:
+            final_icon = existing_new["icon"] or carried_icon
+        else:
+            final_icon = carried_icon
+
         if existing_new:
-            final_icon = None if kind == "human" else (existing_new["icon"] or carried_icon)
             conn.execute(
                 "UPDATE participants SET display_name = ?, kind = ?, icon = ?, last_seen_at = ? WHERE handle = ?",
                 (final_name, kind, final_icon, now, norm_new),
@@ -281,7 +291,7 @@ def rename_participant(
                 INSERT INTO participants (handle, display_name, kind, icon, created_at, last_seen_at)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (norm_new, final_name, kind, carried_icon, now, now),
+                (norm_new, final_name, kind, final_icon, now, now),
             )
 
         if norm_old != norm_new:
