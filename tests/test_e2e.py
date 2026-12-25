@@ -151,3 +151,97 @@ def test_e2e_composer_send_history_recall(live_server: str):
             assert thread_composer.input_value() == ""
         finally:
             browser.close()
+
+
+def test_e2e_thread_drawer_scroll_stays_within_viewport(live_server: str):
+    with playwright_sync.sync_playwright() as p:
+        try:
+            browser = _launch_browser(p)
+        except Exception as exc:
+            pytest.skip(f"Chromium browser not installed locally: {exc}")
+        try:
+            # Create a root message and enough long replies to overflow the thread drawer.
+            root_req = urllib.request.Request(
+                f"{live_server}/api/channels/general/messages",
+                data=json.dumps(
+                    {
+                        "author_handle": "alice",
+                        "author_display_name": "Alice",
+                        "author_kind": "human",
+                        "content": "Thread root for scroll containment test",
+                    }
+                ).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(root_req, timeout=5) as resp:
+                root_id = json.loads(resp.read().decode())["id"]
+
+            for i in range(25):
+                reply_req = urllib.request.Request(
+                    f"{live_server}/api/channels/general/messages",
+                    data=json.dumps(
+                        {
+                            "author_handle": "bob",
+                            "author_display_name": "Bob",
+                            "author_kind": "agent",
+                            "parent_id": root_id,
+                            "content": f"Thread reply #{i + 1}\n\nLine two of reply #{i + 1} for extra vertical height.",
+                        }
+                    ).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(reply_req, timeout=5) as resp:
+                    assert resp.status == 201
+
+            page = browser.new_page(viewport={"width": 1280, "height": 720})
+            page.goto(live_server, wait_until="domcontentloaded")
+            page.locator("#sse-status", has_text="live").wait_for(timeout=10000)
+
+            page.locator("#messages-list .message-card", has_text="Thread root for scroll containment test").locator(".reply-btn").click()
+            thread_scroll = page.locator("#thread-scroll")
+            thread_scroll.wait_for(timeout=5000)
+            page.locator("#thread-drawer .thread-replies", has_text="Thread reply #25").wait_for(timeout=5000)
+
+            # Scroll past the bottom of the thread drawer using wheel events.
+            box = thread_scroll.bounding_box()
+            assert box is not None
+            page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            for _ in range(10):
+                page.mouse.wheel(0, 800)
+
+            metrics = page.evaluate(
+                """() => {
+                    const vh = window.innerHeight;
+                    const shell = document.querySelector('.app-shell').getBoundingClientRect();
+                    const mainPane = document.querySelector('.main-pane').getBoundingClientRect();
+                    const drawer = document.querySelector('#thread-drawer').getBoundingClientRect();
+                    const composer = document.querySelector('#thread-drawer .thread-composer').getBoundingClientRect();
+                    const scrollEl = document.querySelector('#thread-scroll');
+                    return {
+                        vh,
+                        docScrollTop: document.documentElement.scrollTop,
+                        bodyScrollTop: document.body.scrollTop,
+                        docScrollHeight: document.documentElement.scrollHeight,
+                        shellBottom: shell.bottom,
+                        mainBottom: mainPane.bottom,
+                        drawerBottom: drawer.bottom,
+                        composerBottom: composer.bottom,
+                        threadScrollTop: scrollEl.scrollTop,
+                        threadScrollHeight: scrollEl.scrollHeight,
+                        threadClientHeight: scrollEl.clientHeight,
+                    };
+                }"""
+            )
+            assert metrics["threadScrollHeight"] > metrics["threadClientHeight"]
+            assert metrics["threadScrollTop"] > 0
+            assert metrics["docScrollTop"] == 0
+            assert metrics["bodyScrollTop"] == 0
+            assert metrics["docScrollHeight"] <= metrics["vh"] + 1
+            assert metrics["shellBottom"] <= metrics["vh"] + 1
+            assert metrics["mainBottom"] <= metrics["vh"] + 1
+            assert metrics["drawerBottom"] <= metrics["vh"] + 1
+            assert metrics["composerBottom"] <= metrics["vh"] + 1
+        finally:
+            browser.close()

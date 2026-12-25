@@ -409,7 +409,7 @@ def test_sidebar_resizer_and_compact_participant_flag(client: TestClient):
         "/api/participants",
         json={"handle": "chip-bot", "display_name": "Chip Bot", "kind": "agent", "icon": "devin"},
     )
-    sub = hub.subscribe(handle="chip-bot", kind="agent", mode="wait", channel="general")
+    hub.subscribe(handle="chip-bot", kind="agent", mode="wait", channel="general")
     try:
         html = client.get("/").text
     finally:

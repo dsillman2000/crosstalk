@@ -75,6 +75,7 @@
       margin: 0;
       padding: 0;
       height: 100%;
+      overflow: hidden;
       background: var(--bg);
       color: var(--text);
       font-family: var(--sans);
@@ -85,6 +86,8 @@
     .app-shell {
       display: flex;
       height: 100vh;
+      height: 100dvh;
+      max-height: 100dvh;
       overflow: hidden;
     }
 
@@ -93,6 +96,8 @@
       width: var(--sidebar-width, 260px);
       min-width: 180px;
       max-width: 560px;
+      height: 100%;
+      min-height: 0;
       background: var(--bg-sidebar);
       border-right: 1px solid var(--border);
       display: flex;
@@ -200,7 +205,9 @@
 
     .sidebar-scroll {
       flex: 1;
+      min-height: 0;
       overflow-y: auto;
+      overscroll-behavior: contain;
       padding: 10px 0;
     }
 
@@ -650,6 +657,8 @@
     .main-pane {
       flex: 1;
       min-width: 0;
+      height: 100%;
+      min-height: 0;
       display: flex;
       flex-direction: column;
       overflow: hidden;
@@ -811,7 +820,9 @@
 
     .messages-scroll {
       flex: 1;
+      min-height: 0;
       overflow-y: auto;
+      overscroll-behavior: contain;
       padding: 14px 20px;
     }
 
@@ -1018,6 +1029,7 @@
 
     /* Composer */
     .composer {
+      flex-shrink: 0;
       padding: 12px 20px 16px;
       border-top: 1px solid var(--border);
       background: var(--bg-sidebar);
@@ -1214,6 +1226,8 @@
       width: var(--thread-width, 460px);
       min-width: 320px;
       max-width: calc(100vw - var(--sidebar-width, 260px) - 12px);
+      height: 100%;
+      min-height: 0;
       border-left: 1px solid var(--border);
       background: var(--bg-sidebar);
       display: flex;
@@ -1249,7 +1263,9 @@
     .thread-panel {
       display: flex;
       flex-direction: column;
+      flex: 1;
       height: 100%;
+      min-height: 0;
       overflow: hidden;
     }
     .thread-header {
@@ -1426,7 +1442,9 @@
     .fonts-status.ok { color: var(--agent); }
     .thread-scroll {
       flex: 1;
+      min-height: 0;
       overflow-y: auto;
+      overscroll-behavior: contain;
       padding: 12px 14px;
     }
     .thread-divider {
@@ -1439,6 +1457,7 @@
       border-bottom: 1px solid var(--border);
     }
     .thread-composer {
+      flex-shrink: 0;
       padding: 10px 14px 14px;
     }
 
