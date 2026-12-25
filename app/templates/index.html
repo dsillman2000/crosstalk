@@ -90,8 +90,9 @@
 
     /* Sidebar */
     .sidebar {
-      width: 260px;
-      min-width: 220px;
+      width: var(--sidebar-width, 260px);
+      min-width: 180px;
+      max-width: 560px;
       background: var(--bg-sidebar);
       border-right: 1px solid var(--border);
       display: flex;
@@ -402,6 +403,7 @@
       padding: 5px 14px;
       cursor: pointer;
       font-size: 13px;
+      min-width: 0;
     }
     .participant-item:hover { background: var(--bg-hover); }
     .participant-item.is-offline { opacity: 0.55; }
@@ -420,16 +422,55 @@
     .participant-item:hover .participant-remove { opacity: 1; }
     .participant-remove:hover { color: var(--danger); }
     .participant-name {
+      flex: 1 1 auto;
+      min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
     }
     .participant-handle {
+      flex: 0 1 auto;
+      min-width: 0;
+      max-width: 42%;
       color: var(--text-muted);
       font-size: 11px;
       font-family: var(--mono);
       overflow: hidden;
       text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .participant-flag {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      height: 18px;
+      padding: 0 5px;
+      border-radius: 6px;
+      background: var(--bg-elevated);
+      color: var(--text-muted);
+      border: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .participant-flag svg {
+      width: 11px;
+      height: 11px;
+      flex-shrink: 0;
+    }
+    .participant-flag.is-agent {
+      background: var(--agent-soft);
+      color: var(--agent);
+      border-color: transparent;
+    }
+    .participant-flag.is-wait {
+      background: var(--wait-soft);
+      color: var(--wait);
+      border-color: transparent;
+    }
+    .participant-flag.is-sse {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-color: transparent;
     }
 
     .status-dot {
@@ -1108,7 +1149,8 @@
     .muted { color: var(--text-muted); }
     .small { font-size: 12px; }
 
-    /* Slack-style Right-Hand Thread Drawer (resizable + snap-to-expand) */
+    /* Resizable side panes (left sidebar + right-hand thread drawer) */
+    .sidebar-resizer,
     .thread-resizer {
       width: 6px;
       margin-left: -3px;
@@ -1118,8 +1160,10 @@
       z-index: 20;
       flex-shrink: 0;
       background: transparent;
+      touch-action: none;
       transition: background 0.12s ease;
     }
+    .sidebar-resizer::after,
     .thread-resizer::after {
       content: "";
       position: absolute;
@@ -1131,13 +1175,16 @@
       background: transparent;
       transition: background 0.12s ease;
     }
+    .sidebar-resizer:hover::after,
     .thread-resizer:hover::after,
+    .app-shell.is-resizing-sidebar .sidebar-resizer::after,
     .app-shell.is-resizing-thread .thread-resizer::after {
       background: var(--accent);
     }
     .app-shell:has(#thread-drawer:empty) .thread-resizer {
       display: none;
     }
+    .app-shell.is-resizing-sidebar,
     .app-shell.is-resizing-thread {
       user-select: none;
       cursor: col-resize;
@@ -1153,7 +1200,7 @@
     .thread-drawer {
       width: var(--thread-width, 460px);
       min-width: 320px;
-      max-width: calc(100vw - 260px);
+      max-width: calc(100vw - var(--sidebar-width, 260px) - 12px);
       border-left: 1px solid var(--border);
       background: var(--bg-sidebar);
       display: flex;
@@ -1442,6 +1489,13 @@
         </div>
       </div>
     </aside>
+
+    <div id="sidebar-resizer"
+         class="sidebar-resizer"
+         role="separator"
+         aria-orientation="vertical"
+         aria-label="Resize sidebar"
+         title="Drag to resize sidebar"></div>
 
     <!-- Main Timeline -->
     <main class="main-pane">
@@ -2748,6 +2802,72 @@
       }
     }
 
+    const SIDEBAR_MIN_WIDTH = 180;
+    const SIDEBAR_DEFAULT_WIDTH = 260;
+    const SIDEBAR_MAX_WIDTH = 560;
+    const MAIN_PANE_MIN_WIDTH = 360;
+
+    function getSavedSidebarWidth() {
+      const parsed = parseInt(localStorage.getItem("crosstalk_sidebar_width") || "", 10);
+      if (Number.isNaN(parsed)) return SIDEBAR_DEFAULT_WIDTH;
+      return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, parsed));
+    }
+
+    function applySidebarWidth(px) {
+      const shell = document.querySelector(".app-shell");
+      if (!shell) return Math.round(px);
+      const drawer = document.getElementById("thread-drawer");
+      const drawerOpen = drawer && drawer.children.length && !shell.classList.contains("thread-expanded");
+      const drawerWidth = drawerOpen ? drawer.getBoundingClientRect().width : 0;
+      const chromeWidth = 18;
+      const maxByViewport = Math.max(
+        SIDEBAR_MIN_WIDTH,
+        window.innerWidth - drawerWidth - MAIN_PANE_MIN_WIDTH - chromeWidth
+      );
+      const maxWidth = Math.min(SIDEBAR_MAX_WIDTH, maxByViewport);
+      const clamped = Math.max(SIDEBAR_MIN_WIDTH, Math.min(px, maxWidth));
+      shell.style.setProperty("--sidebar-width", `${Math.round(clamped)}px`);
+      return Math.round(clamped);
+    }
+
+    function initSidebarResizer() {
+      const resizer = document.getElementById("sidebar-resizer");
+      const shell = document.querySelector(".app-shell");
+      if (!resizer || !shell) return;
+
+      applySidebarWidth(getSavedSidebarWidth());
+
+      resizer.addEventListener("pointerdown", (startEvt) => {
+        if (startEvt.button !== 0) return;
+        startEvt.preventDefault();
+        resizer.setPointerCapture(startEvt.pointerId);
+        shell.classList.add("is-resizing-sidebar");
+
+        let lastWidth = getSavedSidebarWidth();
+        const onMove = (evt) => {
+          const shellLeft = shell.getBoundingClientRect().left;
+          lastWidth = applySidebarWidth(evt.clientX - shellLeft);
+        };
+        const onUp = (evt) => {
+          resizer.releasePointerCapture(evt.pointerId);
+          resizer.removeEventListener("pointermove", onMove);
+          resizer.removeEventListener("pointerup", onUp);
+          resizer.removeEventListener("pointercancel", onUp);
+          shell.classList.remove("is-resizing-sidebar");
+          lastWidth = applySidebarWidth(lastWidth);
+          localStorage.setItem("crosstalk_sidebar_width", String(lastWidth));
+        };
+
+        resizer.addEventListener("pointermove", onMove);
+        resizer.addEventListener("pointerup", onUp);
+        resizer.addEventListener("pointercancel", onUp);
+      });
+
+      window.addEventListener("resize", () => {
+        applySidebarWidth(getSavedSidebarWidth());
+      });
+    }
+
     const THREAD_MIN_WIDTH = 320;
     const THREAD_DEFAULT_WIDTH = 460;
     const THREAD_SNAP_THRESHOLD = 140;
@@ -3221,6 +3341,7 @@
       applyTheme();
       applyFontSize(localStorage.getItem("crosstalk_font_size") || 14);
       applySavedFonts(false);
+      initSidebarResizer();
       initThreadResizer();
       syncIdentityDOM();
       connectSSE();

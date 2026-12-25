@@ -11,13 +11,31 @@
   </span>
   <span class="participant-name">{{ p.display_name }}</span>
   <span class="participant-handle">@{{ p.handle }}</span>
-  {% if p.kind == 'agent' %}
-  <span class="badge badge-agent">agent</span>
-  {% endif %}
-  {% if 'wait' in p.modes %}
-  <span class="badge badge-wait" title="Waiting for @mention">wait</span>
-  {% elif 'sse' in p.modes %}
-  <span class="badge badge-sse" title="Streaming SSE">sse</span>
+  {% set participant_mode = 'wait' if 'wait' in p.modes else ('sse' if 'sse' in p.modes else '') %}
+  {% if p.kind == 'agent' or participant_mode %}
+  <span class="participant-flag{% if p.kind == 'agent' %} is-agent{% endif %}{% if participant_mode %} is-{{ participant_mode }}{% endif %}"
+        title="{% if p.kind == 'agent' %}Agent{% if participant_mode %} · {% endif %}{% endif %}{% if participant_mode == 'wait' %}Waiting for @mention{% elif participant_mode == 'sse' %}Streaming SSE{% endif %}">
+    {% if p.kind == 'agent' %}
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+      <rect x="5" y="9" width="14" height="11" rx="2"></rect>
+      <path d="M12 9V5"></path>
+      <circle cx="12" cy="4" r="1"></circle>
+      <circle cx="9.5" cy="14" r="0.8" fill="currentColor" stroke="none"></circle>
+      <circle cx="14.5" cy="14" r="0.8" fill="currentColor" stroke="none"></circle>
+      <path d="M9 17.5h6"></path>
+    </svg>
+    {% endif %}
+    {% if participant_mode == 'wait' %}
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+      <circle cx="12" cy="12" r="9"></circle>
+      <path d="M12 7v5l3 2"></path>
+    </svg>
+    {% elif participant_mode == 'sse' %}
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+      <path d="M3 12h4l2-7 4 14 2-7h6"></path>
+    </svg>
+    {% endif %}
+  </span>
   {% endif %}
   <button type="button"
           class="participant-remove"

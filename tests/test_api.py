@@ -332,6 +332,28 @@ def test_sse_html_initial_snapshot_and_replay(client: TestClient):
     assert f'id="msg-{msg["id"]}"' in joined
 
 
+def test_sidebar_resizer_and_compact_participant_flag(client: TestClient):
+    from app.hub import hub
+
+    client.post(
+        "/api/participants",
+        json={"handle": "chip-bot", "display_name": "Chip Bot", "kind": "agent", "icon": "devin"},
+    )
+    sub = hub.subscribe(handle="chip-bot", kind="agent", mode="wait", channel="general")
+    try:
+        html = client.get("/").text
+    finally:
+        hub.disconnect_handle("chip-bot")
+
+    sidebar_html = html.split("<!-- Left Sidebar -->", 1)[1].split("<!-- Main Timeline -->", 1)[0]
+    assert 'id="sidebar-resizer"' in html
+    assert "crosstalk_sidebar_width" in html
+    assert 'class="participant-flag is-agent is-wait"' in sidebar_html
+    assert 'title="Agent · Waiting for @mention"' in sidebar_html
+    assert "badge-agent" not in sidebar_html
+    assert "badge-wait" not in sidebar_html
+
+
 def test_devin_and_snowflake_icons_and_aliases(client: TestClient):
     icons = client.get("/api/icons").json()["icons"]
     assert "devin" in icons
