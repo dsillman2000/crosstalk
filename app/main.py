@@ -487,18 +487,19 @@ def render_message_created_partials(data: dict[str, Any]) -> str:
     return partials
 
 
-def serialize_notification_payload(data: dict[str, Any]) -> str:
-    return json.dumps(
-        {
-            "id": data["id"],
-            "channel_name": data["channel_name"],
-            "parent_id": data.get("parent_id"),
-            "author_handle": data["author_handle"],
-            "author_display_name": data.get("author_display_name") or data["author_handle"],
-            "mentions": data.get("mentions") or [],
-            "content": data.get("content") or "",
-        }
-    )
+def serialize_notification_payload(data: dict[str, Any], *, replayed: bool = False) -> str:
+    payload: dict[str, Any] = {
+        "id": data["id"],
+        "channel_name": data["channel_name"],
+        "parent_id": data.get("parent_id"),
+        "author_handle": data["author_handle"],
+        "author_display_name": data.get("author_display_name") or data["author_handle"],
+        "mentions": data.get("mentions") or [],
+        "content": data.get("content") or "",
+    }
+    if replayed:
+        payload["replayed"] = True
+    return json.dumps(payload)
 
 
 @app.get("/sse/html")
@@ -562,7 +563,7 @@ async def sse_html(
                             event_id=str(enriched["id"]),
                         )
                         yield sse_frame(
-                            serialize_notification_payload(enriched),
+                            serialize_notification_payload(enriched, replayed=True),
                             event="message.created",
                             event_id=str(enriched["id"]),
                         )

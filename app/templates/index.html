@@ -248,21 +248,40 @@
       gap: 4px;
       flex-shrink: 0;
     }
+    .channel-row {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+    .channel-row .channel-item {
+      flex: 1;
+      min-width: 0;
+    }
     .channel-count {
       font-size: 11px;
       color: var(--text-muted);
+      margin-left: auto;
+      padding-left: 6px;
     }
     .channel-actions {
       display: none;
       align-items: center;
       gap: 2px;
+      position: absolute;
+      right: 8px;
+      top: 50%;
+      transform: translateY(-50%);
+      padding-left: 4px;
+      background: var(--bg-hover);
+      border-radius: 4px;
     }
-    .channel-item:hover .channel-actions,
-    .channel-item:focus-within .channel-actions {
+    .channel-row:hover .channel-actions,
+    .channel-row:focus-within .channel-actions {
       display: inline-flex;
     }
-    .channel-item:hover .channel-count {
-      display: none;
+    .channel-row:hover .channel-count,
+    .channel-row:focus-within .channel-count {
+      visibility: hidden;
     }
     .channel-action-btn {
       background: none;
@@ -625,7 +644,8 @@
     .message-card .msg-actions .btn-link:not(.has-replies) {
       opacity: 0;
     }
-    .message-card:hover .msg-actions .btn-link {
+    .message-card:hover .msg-actions .btn-link,
+    .message-card:focus-within .msg-actions .btn-link {
       opacity: 1;
     }
 
@@ -1108,6 +1128,13 @@
     }
     .thread-composer {
       padding: 10px 14px 14px;
+    }
+
+    @media (hover: none) {
+      .channel-actions { display: inline-flex; }
+      .channel-count { display: none; }
+      .participant-remove { opacity: 0.7; }
+      .message-card .msg-actions .btn-link:not(.has-replies) { opacity: 0.75; }
     }
   </style>
 </head>
@@ -2511,18 +2538,19 @@
       msgObserver.observe(msgList, { childList: true, subtree: true });
 
       const drawer = document.getElementById("thread-drawer");
-      let drawerWasEmpty = !drawer.children.length;
+      let currentThreadPanelId = null;
       const drawerObserver = new MutationObserver((mutations) => {
         if (!hasContentMutation(mutations)) return;
         drawerObserver.disconnect();
         try {
-          const isEmpty = !drawer.children.length;
-          if (isEmpty !== drawerWasEmpty) {
-            // Freshly opened thread: start pinned to the bottom.
-            if (!isEmpty) atBottom.thread = true;
-            drawerWasEmpty = isEmpty;
+          const panel = drawer.querySelector(".thread-panel");
+          const panelId = panel ? panel.dataset.parentId || null : null;
+          if (panelId !== currentThreadPanelId) {
+            // Freshly opened (or switched) thread: start pinned to the bottom.
+            currentThreadPanelId = panelId;
+            atBottom.thread = true;
           }
-          if (isEmpty) {
+          if (!drawer.children.length) {
             setThreadExpanded(false);
           } else {
             syncThreadExpandButton();

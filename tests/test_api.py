@@ -881,6 +881,61 @@ def test_overlong_handles_and_channels_are_rejected(client: TestClient):
     assert client.post("/api/participants", json={"handle": "c" * 32, "kind": "agent"}).status_code == 201
 
 
+def test_dom_prefix_scopes_thread_root_partials(client: TestClient):
+    msg = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "root"},
+    ).json()
+    reply = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "bob", "author_kind": "human", "parent_id": msg["id"], "content": "reply"},
+    ).json()
+
+    # Thread drawer renders the root with thread-msg-<id> and replies keep msg-<id>
+    drawer = client.get(f"/ui/channels/general/threads/{msg['id']}")
+    assert drawer.status_code == 200
+    assert f'id="thread-msg-{msg["id"]}"' in drawer.text
+    assert f'id="msg-{msg["id"]}"' not in drawer.text
+    assert f'id="msg-{reply["id"]}"' in drawer.text
+
+    # Edit/view/patch honor dom_prefix; unknown prefixes fall back to msg-
+    edit = client.get(f"/ui/messages/{msg['id']}/edit", params={"dom_prefix": "thread-msg-"})
+    assert edit.status_code == 200
+    assert f'id="thread-msg-{msg["id"]}"' in edit.text
+    assert "dom_prefix=thread-msg-" in edit.text
+    fallback = client.get(f"/ui/messages/{msg['id']}/edit", params={"dom_prefix": "evil-"})
+    assert f'id="msg-{msg["id"]}"' in fallback.text
+    assert 'id="evil-' not in fallback.text
+    view = client.get(f"/ui/messages/{msg['id']}/view", params={"dom_prefix": "thread-msg-"})
+    assert f'id="thread-msg-{msg["id"]}"' in view.text
+    patched = client.patch(
+        f"/ui/messages/{msg['id']}",
+        params={"dom_prefix": "thread-msg-"},
+        data={"author_handle": "alice", "content": "root edited"},
+    )
+    assert patched.status_code == 200
+    assert f'id="thread-msg-{msg["id"]}"' in patched.text
+    assert "root edited" in patched.text
+
+    # Non-top-level ids are not valid thread drawer roots
+    assert client.get(f"/ui/channels/general/threads/{reply['id']}").status_code == 404
+
+
+def test_sse_html_replay_marks_notification_payload_replayed(client: TestClient):
+    msg = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "replay me"},
+    ).json()
+    saw_replayed = False
+    with client.stream("GET", "/sse/html", params={"channel": "general", "handle": "notif-tester", "after": 0}) as resp:
+        assert resp.status_code == 200
+        for line in resp.iter_lines():
+            if line.startswith("data:") and '"replayed": true' in line and f'"id": {msg["id"]}' in line:
+                saw_replayed = True
+                break
+    assert saw_replayed
+
+
 
 
 
