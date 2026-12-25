@@ -18,6 +18,7 @@ DEFAULT_DB_PATH = Path(os.environ.get("CROSSTALK_DB", "crosstalk.db"))
 _UNSET = object()
 DEFAULT_EVENT_RETENTION_MAX = 10000
 DEFAULT_EVENT_RETENTION_DAYS = 7.0
+CONTEXT_BODY_MAX_CHARS = 1000
 
 HANDLE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$")
 CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -130,6 +131,15 @@ def init_db() -> None:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS mentions (
+                handle TEXT NOT NULL,
+                message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                PRIMARY KEY (handle, message_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_mentions_handle_message
+                ON mentions(handle, message_id);
             """
         )
 
@@ -175,7 +185,34 @@ def init_db() -> None:
                 "INSERT INTO channels (name, description, created_at) VALUES (?, ?, ?)",
                 ("general", "Default room for humans and agents", now),
             )
+        _backfill_mentions_in_tx(conn)
         _prune_events_in_tx(conn)
+
+
+def _sync_message_mentions_in_tx(conn: sqlite3.Connection, message_id: int, content: str) -> list[str]:
+    handles = extract_mentions(content)
+    conn.execute("DELETE FROM mentions WHERE message_id = ?", (message_id,))
+    if handles:
+        conn.executemany(
+            "INSERT OR IGNORE INTO mentions (handle, message_id) VALUES (?, ?)",
+            [(h, message_id) for h in handles],
+        )
+    return handles
+
+
+def _backfill_mentions_in_tx(conn: sqlite3.Connection) -> None:
+    done = conn.execute("SELECT value FROM event_meta WHERE key = 'mentions_backfilled'").fetchone()
+    if done is not None:
+        return
+    rows = conn.execute("SELECT id, content FROM messages").fetchall()
+    for r in rows:
+        _sync_message_mentions_in_tx(conn, int(r["id"]), r["content"])
+    conn.execute(
+        """
+        INSERT INTO event_meta (key, value) VALUES ('mentions_backfilled', '1')
+        ON CONFLICT(key) DO UPDATE SET value = '1'
+        """
+    )
 
 
 def _event_retention_limits() -> tuple[int, float]:
@@ -1001,7 +1038,9 @@ def create_message(
             """,
             (channel_id, parent_id, norm_handle, text, now),
         )
-        row = conn.execute(_message_select_sql("WHERE m.id = ?"), (cur.lastrowid,)).fetchone()
+        msg_id = int(cur.lastrowid)
+        _sync_message_mentions_in_tx(conn, msg_id, text)
+        row = conn.execute(_message_select_sql("WHERE m.id = ?"), (msg_id,)).fetchone()
         msg = dict(row)
         enriched = _enrich_message_payload(msg)
         ev = _append_event(
@@ -1040,6 +1079,7 @@ def update_message(
             "UPDATE messages SET content = ?, edited_at = ? WHERE id = ?",
             (text, now, message_id),
         )
+        _sync_message_mentions_in_tx(conn, message_id, text)
         row = conn.execute(_message_select_sql("WHERE m.id = ?"), (message_id,)).fetchone()
         msg = dict(row)
         enriched = _enrich_message_payload(msg)
@@ -1101,3 +1141,229 @@ def delete_message(
             return deleted, events
         deleted["deleted_replies"] = descendants
         return deleted
+
+
+def _truncate_context_message(msg: dict[str, Any], max_body_chars: int = CONTEXT_BODY_MAX_CHARS) -> dict[str, Any]:
+    out = _enrich_message_payload(msg)
+    content = out.get("content") or ""
+    if max_body_chars > 0 and len(content) > max_body_chars:
+        truncated_text = content[: max_body_chars - 1].rstrip() + "…"
+        out["content"] = truncated_text
+        out["html"] = render_markdown(truncated_text)
+        out["truncated"] = True
+    else:
+        out["truncated"] = False
+    return out
+
+
+def list_inbox(
+    handle: str,
+    *,
+    channel_name: str | None = None,
+    after: int | None = None,
+    cursor: int | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Read-only paginated inbox of @mentions and thread replies for `handle`.
+
+    Does NOT mutate read_receipts or participant state.
+    """
+    norm_handle = normalize_handle(handle)
+    norm_channel = normalize_channel(channel_name) if channel_name else None
+    limit = max(1, min(limit, 200))
+
+    effective_after: int | None = after
+    if cursor is not None:
+        effective_after = max(effective_after, cursor) if effective_after is not None else cursor
+
+    clauses = [
+        "m.author_handle != ?",
+        """(
+            EXISTS (SELECT 1 FROM mentions mn WHERE mn.handle = ? AND mn.message_id = m.id)
+            OR (
+                m.parent_id IS NOT NULL
+                AND (
+                    EXISTS (SELECT 1 FROM messages p WHERE p.id = m.parent_id AND p.author_handle = ?)
+                    OR EXISTS (SELECT 1 FROM messages s WHERE s.parent_id = m.parent_id AND s.author_handle = ? AND s.id < m.id)
+                )
+            )
+        )""",
+    ]
+    params: list[Any] = [norm_handle, norm_handle, norm_handle, norm_handle]
+
+    if norm_channel is not None:
+        clauses.append("c.name = ?")
+        params.append(norm_channel)
+    if effective_after is not None:
+        clauses.append("m.id > ?")
+        params.append(effective_after)
+
+    where_sql = "WHERE " + " AND ".join(clauses)
+    sql = _message_select_sql(where_sql, "ORDER BY m.id ASC", "LIMIT ?")
+
+    with connect() as conn:
+        if norm_channel is not None:
+            ch_exists = conn.execute("SELECT id FROM channels WHERE name = ?", (norm_channel,)).fetchone()
+            if ch_exists is None:
+                raise KeyError(f"Channel #{norm_channel} not found")
+
+        rows = conn.execute(sql, (*params, limit + 1)).fetchall()
+        has_more = len(rows) > limit
+        page_rows = [dict(r) for r in rows[:limit]]
+
+        # Batch-fetch read-receipt cursors for this handle across relevant channels
+        receipt_rows = conn.execute(
+            """
+            SELECT c.name AS channel_name, rr.last_read_message_id
+            FROM read_receipts rr
+            JOIN channels c ON c.id = rr.channel_id
+            WHERE rr.participant_handle = ?
+            """,
+            (norm_handle,),
+        ).fetchall()
+        unread_cursors: dict[str, int] = {r["channel_name"]: int(r["last_read_message_id"]) for r in receipt_rows}
+
+        # Batch-fetch all parent/root messages referenced by page_rows
+        parent_ids = sorted({int(m["parent_id"]) for m in page_rows if m["parent_id"] is not None})
+        parents_by_id: dict[int, dict[str, Any]] = {}
+        if parent_ids:
+            placeholders = ",".join("?" for _ in parent_ids)
+            p_rows = conn.execute(
+                _message_select_sql(f"WHERE m.id IN ({placeholders})", "ORDER BY m.id ASC"),
+                tuple(parent_ids),
+            ).fetchall()
+            parents_by_id = {int(r["id"]): _enrich_message_payload(dict(r)) for r in p_rows}
+
+        # Batch-fetch which page message IDs are direct mentions
+        msg_ids = [int(m["id"]) for m in page_rows]
+        direct_mention_ids: set[int] = set()
+        if msg_ids:
+            placeholders = ",".join("?" for _ in msg_ids)
+            m_rows = conn.execute(
+                f"SELECT message_id FROM mentions WHERE handle = ? AND message_id IN ({placeholders})",
+                (norm_handle, *msg_ids),
+            ).fetchall()
+            direct_mention_ids = {int(r["message_id"]) for r in m_rows}
+
+    items: list[dict[str, Any]] = []
+    for m in page_rows:
+        enriched = _enrich_message_payload(m)
+        ch_name = enriched["channel_name"]
+        ch_cursor = unread_cursors.get(ch_name, 0)
+        parent_obj = parents_by_id.get(enriched["parent_id"]) if enriched["parent_id"] is not None else None
+        reason = "mention" if enriched["id"] in direct_mention_ids else "thread_reply"
+        items.append(
+            {
+                "reason": reason,
+                "unread": enriched["id"] > ch_cursor,
+                "channel": ch_name,
+                "unread_cursor": ch_cursor,
+                "message": enriched,
+                "parent": parent_obj,
+                "root": parent_obj,
+            }
+        )
+
+    next_cursor = items[-1]["message"]["id"] if has_more and items else None
+    result_unread_cursor: Any = unread_cursors.get(norm_channel, 0) if norm_channel is not None else unread_cursors
+    return {
+        "handle": norm_handle,
+        "channel": norm_channel,
+        "unread_cursor": result_unread_cursor,
+        "items": items,
+        "has_more": has_more,
+        "next_cursor": next_cursor,
+    }
+
+
+def get_message_context(
+    message_id: int,
+    *,
+    window: int = 5,
+    max_body_chars: int = CONTEXT_BODY_MAX_CHARS,
+    fallback_channel_name: str | None = None,
+    fallback_parent_id: int | None = None,
+) -> dict[str, Any]:
+    """Build walk-up conversation context for a message in a single batched DB connection."""
+    n = max(0, min(int(window), 10))
+    with connect() as conn:
+        target_row = conn.execute(_message_select_sql("WHERE m.id = ?"), (message_id,)).fetchone()
+        if target_row is not None:
+            channel_id = int(target_row["channel_id"])
+            parent_id = target_row["parent_id"]
+            ch_row = conn.execute("SELECT id, name, description FROM channels WHERE id = ?", (channel_id,)).fetchone()
+        elif fallback_channel_name is not None:
+            ch_row = conn.execute(
+                "SELECT id, name, description FROM channels WHERE name = ?",
+                (normalize_channel(fallback_channel_name),),
+            ).fetchone()
+            channel_id = int(ch_row["id"]) if ch_row is not None else None
+            parent_id = fallback_parent_id
+        else:
+            return {
+                "channel_description": "",
+                "charter": None,
+                "parent": None,
+                "root": None,
+                "before": [],
+                "after": [],
+                "max_body_chars": max_body_chars,
+            }
+
+        channel_description = ch_row["description"] if ch_row is not None else ""
+        parent_obj: dict[str, Any] | None = None
+        if parent_id is not None:
+            p_row = conn.execute(_message_select_sql("WHERE m.id = ?"), (parent_id,)).fetchone()
+            if p_row is not None:
+                parent_obj = _truncate_context_message(dict(p_row), max_body_chars)
+
+        before_msgs: list[dict[str, Any]] = []
+        after_msgs: list[dict[str, Any]] = []
+        if n > 0 and channel_id is not None:
+            if parent_id is not None:
+                b_rows = conn.execute(
+                    _message_select_sql(
+                        "WHERE m.channel_id = ? AND m.parent_id = ? AND m.id < ?",
+                        "ORDER BY m.id DESC",
+                        "LIMIT ?",
+                    ),
+                    (channel_id, parent_id, message_id, n),
+                ).fetchall()
+                a_rows = conn.execute(
+                    _message_select_sql(
+                        "WHERE m.channel_id = ? AND m.parent_id = ? AND m.id > ?",
+                        "ORDER BY m.id ASC",
+                        "LIMIT ?",
+                    ),
+                    (channel_id, parent_id, message_id, n),
+                ).fetchall()
+            else:
+                b_rows = conn.execute(
+                    _message_select_sql(
+                        "WHERE m.channel_id = ? AND m.parent_id IS NULL AND m.id < ?",
+                        "ORDER BY m.id DESC",
+                        "LIMIT ?",
+                    ),
+                    (channel_id, message_id, n),
+                ).fetchall()
+                a_rows = conn.execute(
+                    _message_select_sql(
+                        "WHERE m.channel_id = ? AND m.parent_id IS NULL AND m.id > ?",
+                        "ORDER BY m.id ASC",
+                        "LIMIT ?",
+                    ),
+                    (channel_id, message_id, n),
+                ).fetchall()
+
+            before_msgs = [_truncate_context_message(dict(r), max_body_chars) for r in reversed(b_rows)]
+            after_msgs = [_truncate_context_message(dict(r), max_body_chars) for r in a_rows]
+
+    return {
+        "channel_description": channel_description,
+        "charter": None,
+        "parent": parent_obj,
+        "root": parent_obj,
+        "before": before_msgs,
+        "after": after_msgs,
+        "max_body_chars": max_body_chars,
+    }

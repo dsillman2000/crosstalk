@@ -297,6 +297,67 @@ def cmd_read(ctx: click.Context, handle: str, channel: str, message_id: int) -> 
     click.echo(json.dumps(res, indent=2))
 
 
+@cli.command("inbox")
+@click.option("--handle", required=True, help="Handle whose mentions & thread replies to fetch.")
+@click.option("--channel", default=None, help="Optional channel filter.")
+@click.option("--after", type=int, default=None, help="Only return items with message id > after.")
+@click.option("--cursor", type=int, default=None, help="Pagination cursor.")
+@click.option("--limit", type=int, default=50, show_default=True, help="Maximum items to return.")
+@click.option(
+    "--format",
+    "fmt",
+    type=click.Choice(["json", "table"]),
+    default="json",
+    show_default=True,
+    help="Output format.",
+)
+@click.pass_context
+def cmd_inbox(
+    ctx: click.Context,
+    handle: str,
+    channel: str | None,
+    after: int | None,
+    cursor: int | None,
+    limit: int,
+    fmt: str,
+) -> None:
+    """Fetch paginated @mentions and thread replies for a handle (read-only)."""
+    res = request_json(
+        ctx.obj["url"],
+        "GET",
+        "/api/inbox",
+        params={
+            "handle": handle,
+            "channel": channel,
+            "after": after,
+            "cursor": cursor,
+            "limit": limit,
+        },
+    )
+    if fmt == "json":
+        click.echo(json.dumps(res, indent=2))
+        return
+
+    items = res.get("items") or []
+    if not items:
+        click.echo("(inbox empty)")
+        return
+    header = f"{'ID':>5}  {'CH':<12}  {'REASON':<12}  {'NEW':<3}  {'AUTHOR':<14}  SNIPPET"
+    click.echo(header)
+    click.echo("-" * len(header))
+    for item in items:
+        m = item["message"]
+        snippet = " ".join((m.get("content") or "").split())
+        if len(snippet) > 60:
+            snippet = snippet[:59] + "…"
+        unread_flag = "*" if item.get("unread") else ""
+        click.echo(
+            f"{m['id']:>5}  #{item['channel']:<11}  {item['reason']:<12}  {unread_flag:<3}  @{m['author_handle']:<13}  {snippet}"
+        )
+    if res.get("has_more") and res.get("next_cursor") is not None:
+        click.echo(f"\nMore items available — pass --cursor {res['next_cursor']}")
+
+
 def _format_wait_restart_cmd(
     *,
     url: str,
@@ -306,6 +367,7 @@ def _format_wait_restart_cmd(
     after: int | None,
     timeout: float,
     kind: str,
+    context: int = 0,
 ) -> str:
     parts = ["crosstalk"]
     if url != DEFAULT_URL:
@@ -321,6 +383,8 @@ def _format_wait_restart_cmd(
         parts.extend(["--timeout", str(int(timeout) if timeout.is_integer() else timeout)])
     if kind != "agent":
         parts.extend(["--kind", kind])
+    if context > 0:
+        parts.extend(["--context", str(context)])
     return " ".join(parts)
 
 
@@ -331,6 +395,13 @@ def _format_wait_restart_cmd(
 @click.option("--after", type=int, default=None, help="Only match messages with id > after.")
 @click.option("--timeout", type=float, default=300.0, show_default=True, help="Timeout in seconds.")
 @click.option("--kind", type=click.Choice(["agent", "human"]), default="agent", show_default=True)
+@click.option(
+    "--context",
+    type=click.IntRange(0, 10),
+    default=0,
+    show_default=True,
+    help="Include up to N surrounding messages on match (0-10).",
+)
 @click.pass_context
 def cmd_wait(
     ctx: click.Context,
@@ -340,22 +411,26 @@ def cmd_wait(
     after: int | None,
     timeout: float,
     kind: str,
+    context: int,
 ) -> None:
     """Block until @mentioned (exits 0 on match, 124 on timeout)."""
     if not 1.0 <= timeout <= 3600.0:
         raise click.BadParameter("--timeout must be between 1 and 3600 seconds")
+    params: dict[str, Any] = {
+        "handle": handle,
+        "channel": channel or "",
+        "mentions_only": "false" if all_messages else "true",
+        "after": after,
+        "timeout": timeout,
+        "kind": kind,
+    }
+    if context > 0:
+        params["context"] = context
     res = request_json(
         ctx.obj["url"],
         "GET",
         "/api/wait",
-        params={
-            "handle": handle,
-            "channel": channel or "",
-            "mentions_only": "false" if all_messages else "true",
-            "after": after,
-            "timeout": timeout,
-            "kind": kind,
-        },
+        params=params,
         timeout=timeout + 15.0,
     )
     click.echo(json.dumps(res, indent=2))
@@ -370,6 +445,7 @@ def cmd_wait(
             after=next_after,
             timeout=timeout,
             kind=kind,
+            context=context,
         )
         click.echo(
             f"[crosstalk] Poller returned message #{next_after}. "
@@ -387,6 +463,7 @@ def cmd_wait(
         after=after,
         timeout=timeout,
         kind=kind,
+        context=context,
     )
     click.echo(
         f"[crosstalk] Poller timed out with no new messages. "

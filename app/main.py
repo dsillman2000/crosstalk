@@ -1107,6 +1107,28 @@ async def api_events(
     )
 
 
+@app.get("/api/inbox")
+async def api_inbox(
+    handle: str = Query(..., description="Handle whose mentions & thread replies to fetch"),
+    after: int | None = Query(None, description="Only return items with message id > after"),
+    channel: str | None = Query(None, description="Optional channel filter"),
+    limit: int = Query(50, ge=1, le=200),
+    cursor: int | None = Query(None, description="Pagination cursor (returns items with message id > cursor)"),
+):
+    try:
+        return db.list_inbox(
+            handle,
+            channel_name=channel or None,
+            after=after,
+            cursor=cursor,
+            limit=limit,
+        )
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.get("/api/wait")
 async def api_wait(
     handle: str = Query(..., description="Handle of the waiting agent/human"),
@@ -1115,6 +1137,7 @@ async def api_wait(
     after: int | None = Query(None, description="Only match messages with id > after"),
     timeout: float = Query(300.0, ge=1.0, le=3600.0),
     kind: str = Query("agent", pattern="^(human|agent)$"),
+    context: int = Query(0, ge=0, le=10, description="Number of surrounding messages (0-10) to include on match"),
 ):
     try:
         msg = await hub.wait_for_message(
@@ -1132,7 +1155,15 @@ async def api_wait(
         return {"matched": False, "message": None}
     enriched = enrich_message(msg)
     record_read_receipt(enriched["channel_name"], handle, enriched["id"])
-    return {"matched": True, "message": enriched}
+    response: dict[str, Any] = {"matched": True, "message": enriched}
+    if context > 0:
+        response["context"] = db.get_message_context(
+            enriched["id"],
+            window=context,
+            fallback_channel_name=enriched["channel_name"],
+            fallback_parent_id=enriched.get("parent_id"),
+        )
+    return response
 
 
 def run() -> None:

@@ -1154,6 +1154,182 @@ def test_event_log_live_vs_replay_payload_equality(client: TestClient):
         assert replayed_by_id[eid] == live_pair, f"Payload mismatch for event {eid}"
 
 
+def test_mentions_table_indexing_on_create_update_delete(client: TestClient):
+    from app import db
+
+    m = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "Hi @bot-a and @bot-b"},
+    ).json()
+
+    with db.connect() as conn:
+        rows = conn.execute("SELECT handle FROM mentions WHERE message_id = ? ORDER BY handle", (m["id"],)).fetchall()
+    assert [r["handle"] for r in rows] == ["bot-a", "bot-b"]
+
+    # Editing updates the mentions index
+    client.patch(f"/api/messages/{m['id']}", json={"author_handle": "alice", "content": "Actually just @bot-c"})
+    with db.connect() as conn:
+        rows = conn.execute("SELECT handle FROM mentions WHERE message_id = ? ORDER BY handle", (m["id"],)).fetchall()
+    assert [r["handle"] for r in rows] == ["bot-c"]
+
+    # Deleting cascades and removes indexed mentions
+    client.delete(f"/api/messages/{m['id']}?author_handle=alice")
+    with db.connect() as conn:
+        rows = conn.execute("SELECT handle FROM mentions WHERE message_id = ?", (m["id"],)).fetchall()
+    assert rows == []
+
+
+def test_inbox_pagination_filtering_after_and_no_receipt_side_effects(client: TestClient):
+    client.post("/api/channels", json={"name": "ops", "description": "Ops room"})
+
+    # 1. Direct mention in #general
+    m1 = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "Hey @inbox-bot check this"},
+    ).json()
+    # 2. Thread started by inbox-bot, then bob replies (without @mentioning)
+    root = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "inbox-bot", "author_kind": "agent", "content": "Starting a thread"},
+    ).json()
+    reply = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "bob", "author_kind": "human", "parent_id": root["id"], "content": "Following up!"},
+    ).json()
+    # 3. Direct mention in #ops
+    m3 = client.post(
+        "/api/channels/ops/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "Alert @inbox-bot"},
+    ).json()
+
+    # Mark #general read up to m1 so m1 is read and reply is unread
+    client.post("/api/channels/general/read", json={"handle": "inbox-bot", "last_read_message_id": m1["id"]})
+
+    # Page 1 (limit=2) across all channels
+    page1 = client.get("/api/inbox", params={"handle": "inbox-bot", "limit": 2}).json()
+    assert page1["handle"] == "inbox-bot"
+    assert page1["has_more"] is True
+    assert len(page1["items"]) == 2
+    assert page1["items"][0]["message"]["id"] == m1["id"]
+    assert page1["items"][0]["reason"] == "mention"
+    assert page1["items"][0]["unread"] is False
+    assert page1["items"][1]["message"]["id"] == reply["id"]
+    assert page1["items"][1]["reason"] == "thread_reply"
+    assert page1["items"][1]["unread"] is True
+    assert page1["items"][1]["parent"]["id"] == root["id"]
+    assert page1["items"][1]["root"]["id"] == root["id"]
+    assert page1["next_cursor"] == reply["id"]
+
+    # Page 2 via cursor
+    page2 = client.get("/api/inbox", params={"handle": "inbox-bot", "cursor": page1["next_cursor"], "limit": 2}).json()
+    assert page2["has_more"] is False
+    assert [it["message"]["id"] for it in page2["items"]] == [m3["id"]]
+
+    # Channel filter + after filter
+    ops_only = client.get("/api/inbox", params={"handle": "inbox-bot", "channel": "ops"}).json()
+    assert [it["message"]["id"] for it in ops_only["items"]] == [m3["id"]]
+    assert ops_only["unread_cursor"] == 0
+
+    after_m1 = client.get("/api/inbox", params={"handle": "inbox-bot", "channel": "general", "after": m1["id"]}).json()
+    assert [it["message"]["id"] for it in after_m1["items"]] == [reply["id"]]
+
+    # Pure GET: read receipts must NOT have been mutated by any /api/inbox call
+    gen_receipts = {r["handle"]: r for r in client.get("/api/channels/general/read").json()["receipts"]}
+    assert gen_receipts["inbox-bot"]["last_read_message_id"] == m1["id"]
+    ops_receipts = {r["handle"]: r for r in client.get("/api/channels/ops/read").json()["receipts"]}
+    assert "inbox-bot" not in ops_receipts
+
+
+def test_wait_context_top_level_threaded_deleted_parent_and_backcompat(client: TestClient):
+    from app import db
+
+    # Top-level messages: b1, b2, mention_msg (with long predecessor), a1
+    long_body = "x" * 1500
+    b1 = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": long_body},
+    ).json()
+    b2 = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "before 2"},
+    ).json()
+    m_top = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "ping @ctx-bot"},
+    ).json()
+    a1 = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "after 1"},
+    ).json()
+
+    # Backwards compatibility: context=0 omits `context` key completely
+    r0 = client.get(
+        "/api/wait",
+        params={"handle": "ctx-bot", "channel": "general", "after": b2["id"], "timeout": 1.0},
+    ).json()
+    assert r0["matched"] is True
+    assert r0["message"]["id"] == m_top["id"]
+    assert "context" not in r0
+
+    # Top-level mention with context=2: returns before[b1 (truncated), b2], after[a1], parent=None
+    r_top = client.get(
+        "/api/wait",
+        params={"handle": "ctx-bot", "channel": "general", "after": b2["id"], "timeout": 1.0, "context": 2},
+    ).json()
+    assert r_top["matched"] is True
+    ctx = r_top["context"]
+    assert ctx["channel_description"] == "Default room for humans and agents"
+    assert ctx["parent"] is None
+    assert ctx["root"] is None
+    assert [m["id"] for m in ctx["before"]] == [b1["id"], b2["id"]]
+    assert ctx["before"][0]["truncated"] is True
+    assert len(ctx["before"][0]["content"]) <= db.CONTEXT_BODY_MAX_CHARS
+    assert ctx["before"][1]["truncated"] is False
+    assert [m["id"] for m in ctx["after"]] == [a1["id"]]
+
+    # Threaded mention: returns parent/root and sibling before/after replies (not top-level noise)
+    t_before = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "bob", "author_kind": "human", "parent_id": m_top["id"], "content": "thread before"},
+    ).json()
+    t_mention = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "bob", "author_kind": "human", "parent_id": m_top["id"], "content": "thread @ctx-bot"},
+    ).json()
+    t_after = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "bob", "author_kind": "human", "parent_id": m_top["id"], "content": "thread after"},
+    ).json()
+
+    r_thread = client.get(
+        "/api/wait",
+        params={"handle": "ctx-bot", "channel": "general", "after": t_before["id"], "timeout": 1.0, "context": 3},
+    ).json()
+    t_ctx = r_thread["context"]
+    assert t_ctx["parent"]["id"] == m_top["id"]
+    assert t_ctx["root"]["id"] == m_top["id"]
+    assert [m["id"] for m in t_ctx["before"]] == [t_before["id"]]
+    assert [m["id"] for m in t_ctx["after"]] == [t_after["id"]]
+
+    # Deleted parent fallback: get_message_context handles missing parent/message gracefully
+    client.delete(f"/api/messages/{m_top['id']}?author_handle=alice")
+    orphan_ctx = db.get_message_context(
+        t_mention["id"],
+        window=3,
+        fallback_channel_name="general",
+        fallback_parent_id=m_top["id"],
+    )
+    assert orphan_ctx["parent"] is None
+    assert orphan_ctx["root"] is None
+    assert orphan_ctx["before"] == []
+    assert orphan_ctx["after"] == []
+
+    # Out-of-range context (>10) rejected with 422
+    bad = client.get("/api/wait", params={"handle": "ctx-bot", "context": 11, "timeout": 1.0})
+    assert bad.status_code == 422
+
+
+
 
 
 

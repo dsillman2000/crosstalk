@@ -21,6 +21,7 @@ EXPECTED_COMMANDS = [
     "delete",
     "messages",
     "read",
+    "inbox",
     "wait",
     "listen",
 ]
@@ -176,8 +177,47 @@ def test_wait_exit_codes():
         assert "crosstalk wait --handle coder-bot --timeout 1" in res.stderr
 
     with patch("app.cli.request_json", return_value={"matched": True, "message": {"id": 5}}):
-        res = runner.invoke(cli, ["wait", "--handle", "coder-bot", "--all", "--after", "4"])
+        res = runner.invoke(cli, ["wait", "--handle", "coder-bot", "--all", "--after", "4", "--context", "3"])
         assert res.exit_code == 0
         assert json.loads(res.stdout)["matched"] is True
         assert "Restart your poller immediately" in res.stderr
-        assert "crosstalk wait --handle coder-bot --all --after 5" in res.stderr
+        assert "crosstalk wait --handle coder-bot --all --after 5 --context 3" in res.stderr
+
+
+def test_inbox_command_json_and_table():
+    runner = CliRunner()
+    sample = {
+        "handle": "coder-bot",
+        "channel": None,
+        "unread_cursor": {"general": 1},
+        "items": [
+            {
+                "reason": "mention",
+                "unread": True,
+                "channel": "general",
+                "unread_cursor": 1,
+                "message": {"id": 7, "author_handle": "alice", "content": "Hey @coder-bot please review"},
+                "parent": None,
+                "root": None,
+            }
+        ],
+        "has_more": True,
+        "next_cursor": 7,
+    }
+    with patch("app.cli.request_json", return_value=sample) as mock_req:
+        res_json = runner.invoke(cli, ["inbox", "--handle", "coder-bot", "--limit", "10"])
+        assert res_json.exit_code == 0
+        assert json.loads(res_json.stdout)["items"][0]["message"]["id"] == 7
+        mock_req.assert_called_once_with(
+            "http://127.0.0.1:8000",
+            "GET",
+            "/api/inbox",
+            params={"handle": "coder-bot", "channel": None, "after": None, "cursor": None, "limit": 10},
+        )
+
+    with patch("app.cli.request_json", return_value=sample):
+        res_tbl = runner.invoke(cli, ["inbox", "--handle", "coder-bot", "--format", "table"])
+        assert res_tbl.exit_code == 0
+        assert "#general" in res_tbl.stdout
+        assert "@alice" in res_tbl.stdout
+        assert "--cursor 7" in res_tbl.stdout
