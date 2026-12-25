@@ -1,0 +1,18 @@
+app/templates/index.html
+  h_4cc74772b10fd4 78,89-90,99-100,208,210,660-661,823,825,1032,1229-1230,1266,1268,1445,1447,1460
+tests/test_api.py
+  h_4cc74772b10fd4 412
+tests/test_e2e.py
+  h_4cc74772b10fd4 154-247
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0c3df56d8c7bfcd977629be47039e69a19b47525",
+  "prompts": {},
+  "humans": {
+    "h_4cc74772b10fd4": {
+      "author": "dsillman2000 <dsillman2000@yahoo.com>"
+    }
+  }
+}
