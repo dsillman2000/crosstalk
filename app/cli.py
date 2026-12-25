@@ -91,6 +91,12 @@ def cmd_join(ctx: click.Context, handle: str, name: str | None, kind: str, icon:
     if icon is not None:
         body["icon"] = icon
     res = request_json(ctx.obj["url"], "POST", "/api/participants", body=body)
+    assigned = res.get("handle") if isinstance(res, dict) else None
+    if assigned and assigned.lower() != handle.strip().lstrip("@").lower():
+        click.echo(
+            f"note: handle {handle.strip()!r} was already taken; registered as {assigned!r}",
+            err=True,
+        )
     click.echo(json.dumps(res, indent=2))
 
 

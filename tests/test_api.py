@@ -275,6 +275,76 @@ def test_agent_leave_removes_participant_and_disconnects_wait(client: TestClient
     assert any(m["id"] == msg["id"] and m["content"] == "Signing off soon" for m in msgs)
 
 
+def test_join_auto_suffixes_handle_while_online(client: TestClient, monkeypatch):
+    from app.hub import hub
+
+    monkeypatch.setattr(hub, "_grace_seconds", 0.0)
+
+    r1 = client.post(
+        "/api/participants",
+        json={"handle": "twin-bot", "display_name": "Twin One", "kind": "agent"},
+    )
+    assert r1.status_code == 201
+    assert r1.json()["handle"] == "twin-bot"
+
+    def waiter():
+        client.get("/api/wait", params={"handle": "twin-bot", "channel": "general", "timeout": 3.0})
+
+    t = threading.Thread(target=waiter, daemon=True)
+    t.start()
+    time.sleep(0.3)
+
+    # A second agent joining the same live handle gets a distinct suffixed identity
+    r2 = client.post(
+        "/api/participants",
+        json={"handle": "twin-bot", "display_name": "Twin Two", "kind": "agent"},
+    )
+    assert r2.status_code == 201
+    assert r2.json()["handle"] == "twin-bot-2"
+    assert r2.json()["display_name"] == "Twin Two"
+
+    # A third collision skips the now-taken suffixed handle
+    r3 = client.post("/api/participants", json={"handle": "twin-bot", "kind": "agent"})
+    assert r3.status_code == 201
+    assert r3.json()["handle"] == "twin-bot-3"
+
+    handles = [p["handle"] for p in client.get("/api/participants").json()["participants"]]
+    assert {"twin-bot", "twin-bot-2", "twin-bot-3"} <= set(handles)
+
+    # Once the original goes offline, re-joining updates the original identity
+    t.join(timeout=5)
+    time.sleep(0.2)
+    r4 = client.post(
+        "/api/participants",
+        json={"handle": "twin-bot", "display_name": "Twin One", "kind": "agent"},
+    )
+    assert r4.status_code == 201
+    assert r4.json()["handle"] == "twin-bot"
+
+
+def test_join_suffix_never_reuses_existing_handles(client: TestClient, monkeypatch):
+    from app.hub import hub
+
+    monkeypatch.setattr(hub, "_grace_seconds", 0.0)
+
+    client.post("/api/participants", json={"handle": "skip-bot", "kind": "agent"})
+    client.post("/api/participants", json={"handle": "skip-bot-2", "kind": "agent"})
+    # Departed participants still own their handle — it must not be recycled
+    client.post("/api/participants/leave", json={"handle": "skip-bot-2"})
+
+    def waiter():
+        client.get("/api/wait", params={"handle": "skip-bot", "channel": "general", "timeout": 2.0})
+
+    t = threading.Thread(target=waiter, daemon=True)
+    t.start()
+    time.sleep(0.3)
+
+    r = client.post("/api/participants", json={"handle": "skip-bot", "kind": "agent"})
+    assert r.status_code == 201
+    assert r.json()["handle"] == "skip-bot-3"
+    t.join(timeout=5)
+
+
 def test_channel_rename_and_delete(client: TestClient):
     # Create channel and post a message in it
     assert client.post("/api/channels", json={"name": "scratch", "description": "Temp"}).status_code == 201

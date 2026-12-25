@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import unicodedata
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -776,6 +777,41 @@ def _validate_icon(kind: str, icon: Any) -> str | None:
     return slug
 
 
+def _insert_participant(
+    conn: sqlite3.Connection,
+    handle: str,
+    display_name: str | None,
+    kind: str,
+    icon: Any,
+    now: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """INSERT a brand-new participant row and append audit + event records."""
+    final_name = display_name.strip() if display_name and display_name.strip() else handle
+    final_icon = None if (kind == "human" or icon is _UNSET) else icon
+    conn.execute(
+        """
+        INSERT INTO participants (handle, display_name, kind, icon, created_at, last_seen_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (handle, final_name, kind, final_icon, now, now),
+    )
+    row = conn.execute(
+        "SELECT handle, display_name, kind, icon, created_at, last_seen_at FROM participants WHERE handle = ?",
+        (handle,),
+    ).fetchone()
+    p = dict(row)
+    _append_audit(
+        conn,
+        action="participant.register",
+        actor_handle=p["handle"],
+        target_id=p["handle"],
+        metadata={"display_name": p["display_name"], "kind": p["kind"], "icon": p["icon"]},
+        created_at=now,
+    )
+    ev = _append_event(conn, kind="participant.updated", payload=p, created_at=now)
+    return p, ev
+
+
 def upsert_participant(
     handle: str,
     display_name: str | None = None,
@@ -806,31 +842,75 @@ def upsert_participant(
                 "UPDATE participants SET display_name = ?, kind = ?, icon = ?, last_seen_at = ?, departed_at = NULL WHERE handle = ?",
                 (new_name, kind, new_icon, now, norm),
             )
-        else:
-            final_name = display_name.strip() if display_name and display_name.strip() else norm
-            final_icon = None if (kind == "human" or validated_icon is _UNSET) else validated_icon
-            conn.execute(
-                """
-                INSERT INTO participants (handle, display_name, kind, icon, created_at, last_seen_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (norm, final_name, kind, final_icon, now, now),
+            row = conn.execute(
+                "SELECT handle, display_name, kind, icon, created_at, last_seen_at FROM participants WHERE handle = ?",
+                (norm,),
+            ).fetchone()
+            p = dict(row)
+            _append_audit(
+                conn,
+                action="participant.register",
+                actor_handle=p["handle"],
+                target_id=p["handle"],
+                metadata={"display_name": p["display_name"], "kind": p["kind"], "icon": p["icon"]},
+                created_at=now,
             )
-        row = conn.execute(
-            "SELECT handle, display_name, kind, icon, created_at, last_seen_at FROM participants WHERE handle = ?",
-            (norm,),
-        ).fetchone()
-        p = dict(row)
-        _append_audit(
-            conn,
-            action="participant.register",
-            actor_handle=p["handle"],
-            target_id=p["handle"],
-            metadata={"display_name": p["display_name"], "kind": p["kind"], "icon": p["icon"]},
-            created_at=now,
-        )
-        ev = _append_event(conn, kind="participant.updated", payload=p, created_at=now)
+            ev = _append_event(conn, kind="participant.updated", payload=p, created_at=now)
+        else:
+            p, ev = _insert_participant(conn, norm, display_name, kind, validated_icon, now)
         return (p, ev) if return_event else p
+
+
+_PARTICIPANT_ALLOC_LOCK = threading.Lock()
+
+
+def _suffixed_handle(base: str, n: int) -> str:
+    suffix = f"-{n}"
+    return f"{base[:32 - len(suffix)]}{suffix}"
+
+
+def _next_free_handle(conn: sqlite3.Connection, base: str, blocked: set[str]) -> str:
+    """First variant of ``base`` (base, base-2, base-3, ...) with no participant
+    row at all and not present in ``blocked`` (e.g. currently-online handles)."""
+    n = 1
+    while True:
+        candidate = base if n == 1 else _suffixed_handle(base, n)
+        taken = candidate in blocked or conn.execute(
+            "SELECT 1 FROM participants WHERE handle = ?", (candidate,)
+        ).fetchone() is not None
+        if not taken:
+            return candidate
+        n += 1
+        if n > 9999:
+            raise ValueError(f"No available handle variant for {base!r}")
+
+
+def register_unique_participant(
+    handle: str,
+    display_name: str | None = None,
+    kind: str = "human",
+    icon: Any = _UNSET,
+    *,
+    blocked_handles: Any = (),
+    return_event: bool = False,
+) -> Any:
+    """Register a NEW participant, auto-suffixing ``handle`` on collision.
+
+    Unlike :func:`upsert_participant`, this never updates an existing row: the
+    first free variant of ``handle`` that has no participant record and is not
+    in ``blocked_handles`` (e.g. currently-online handles) is inserted instead.
+    Serialized so concurrent joins cannot claim the same variant.
+    """
+    norm = normalize_handle(handle)
+    if kind not in ("human", "agent"):
+        raise ValueError("kind must be 'human' or 'agent'")
+    validated_icon = _validate_icon(kind, icon) if icon is not _UNSET else _UNSET
+    now = utcnow()
+    with _PARTICIPANT_ALLOC_LOCK:
+        with connect() as conn:
+            candidate = _next_free_handle(conn, norm, set(blocked_handles))
+            p, ev = _insert_participant(conn, candidate, display_name, kind, validated_icon, now)
+            return (p, ev) if return_event else p
 
 
 def ensure_participant(

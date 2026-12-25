@@ -53,7 +53,23 @@ async def api_upsert_participant(body: ParticipantIn):
     if "icon" in body.model_fields_set:
         kwargs["icon"] = body.icon
     try:
-        p, ev = await run_db(db.upsert_participant, body.handle, **kwargs, return_event=True)
+        requested = db.normalize_handle(body.handle)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    online_handles = set(hub.presence_snapshot())
+    try:
+        if requested in online_handles:
+            # Another agent is already live under this handle — allocate a
+            # distinct suffixed handle so simultaneous agents never collide.
+            p, ev = await run_db(
+                db.register_unique_participant,
+                requested,
+                blocked_handles=online_handles,
+                **kwargs,
+                return_event=True,
+            )
+        else:
+            p, ev = await run_db(db.upsert_participant, body.handle, **kwargs, return_event=True)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     publish_logged_event(ev, channel=None)
