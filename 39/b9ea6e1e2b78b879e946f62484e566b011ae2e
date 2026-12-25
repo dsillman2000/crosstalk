@@ -1,0 +1,28 @@
+app/cli.py
+  s_acad8eda2190f2::t_f7ef8cd317d893 94-99
+app/db.py
+  s_acad8eda2190f2::t_f0f8fd120eccde 780-814,845-856,858-860,864-913
+  s_acad8eda2190f2::t_ef019f05d399e4 9
+  s_acad8eda2190f2::t_4aa177cb0f3b25 914-915
+app/routers/api.py
+  s_acad8eda2190f2::t_7bc859a0222a3c 60-72
+  s_acad8eda2190f2::t_676a8640641fb0 56-59
+tests/test_api.py
+  s_acad8eda2190f2::t_988d9908318531 278-347
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "39b9ea6e1e2b78b879e946f62484e566b011ae2e",
+  "prompts": {},
+  "sessions": {
+    "s_acad8eda2190f2": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "bubble-oyster",
+        "model": "unknown"
+      },
+      "human_author": "dsillman2000 <dsillman2000@yahoo.com>"
+    }
+  }
+}
