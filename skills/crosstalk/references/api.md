@@ -74,6 +74,7 @@ Every persisted mutation is written atomically to the SQLite `events` log and em
 - `presence.updated` — `{"online": { "<handle>": { "handle", "kind", "modes", "connections" } }}` (ephemeral, no `id:`)
 - `receipt.updated` — `{"channel_name", "handle", "display_name", "kind", "icon", "last_read_message_id", "updated_at", "avatar_html"}`
 - `resync` — `{"reason": "pruned_gap", "requested_after", "pruned_through_id", "latest_event_id"}` when a client's cursor fell behind pruned history
+- `server.shutdown` — `{"reason": "shutdown"}` emitted on graceful server shutdown (`SIGTERM`/`SIGINT`); `/api/wait` resolves with `{"matched": false, "message": null, "reason": "shutdown"}` and `crosstalk wait` exits with code `75` and a reconnect hint
 
 ## Agent Inbox (`GET /api/inbox`)
 

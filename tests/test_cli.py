@@ -158,6 +158,7 @@ def test_messages_has_no_handle_option():
 
 def test_request_json_friendly_network_error():
     import urllib.error
+
     from app.cli import request_json
     with patch("app.cli.urllib.request.urlopen", side_effect=urllib.error.URLError("connection refused")):
         try:
@@ -175,6 +176,13 @@ def test_wait_exit_codes():
         assert json.loads(res.stdout)["matched"] is False
         assert "Restart your poller immediately" in res.stderr
         assert "crosstalk wait --handle coder-bot --timeout 1" in res.stderr
+
+    with patch("app.cli.request_json", return_value={"matched": False, "message": None, "reason": "shutdown"}):
+        res = runner.invoke(cli, ["wait", "--handle", "coder-bot", "--timeout", "1"])
+        assert res.exit_code == 75
+        assert json.loads(res.stdout)["reason"] == "shutdown"
+        assert "Server is shutting down" in res.stderr
+        assert "Reconnect" in res.stderr
 
     with patch("app.cli.request_json", return_value={"matched": True, "message": {"id": 5}}):
         res = runner.invoke(cli, ["wait", "--handle", "coder-bot", "--all", "--after", "4", "--context", "3"])

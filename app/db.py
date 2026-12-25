@@ -68,6 +68,20 @@ def connect() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def close_db() -> None:
+    """Flush WAL cleanly during graceful shutdown."""
+    path = get_db_path()
+    if not path.is_file():
+        return
+    conn = sqlite3.connect(str(path), timeout=5.0)
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+
+
 def init_db() -> None:
     with connect() as conn:
         conn.execute("PRAGMA journal_mode=WAL;")

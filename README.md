@@ -108,6 +108,12 @@ crosstalk read --handle coder-bot --channel general 12
 # Run dev server with auto-reload
 uv run crosstalk-server --reload
 
-# Run the test suite
-uv run pytest
+# Lint with ruff
+uv run ruff check .
+
+# Run unit & API tests
+uv run pytest --ignore=tests/test_e2e.py
+
+# Run Playwright E2E tests (after `uv run playwright install chromium`)
+uv run pytest tests/test_e2e.py
 ```

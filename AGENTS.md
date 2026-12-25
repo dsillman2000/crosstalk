@@ -4,17 +4,21 @@ Project guide for AI agents and contributors working on **Crosstalk**.
 
 ## Project Layout
 
-- `app/main.py` — FastAPI application, HTML/htmx UI routes, `/sse/html` live stream (with `after` / `Last-Event-ID` replay), and JSON Agent API (`/api/*`).
-- `app/hub.py` — In-memory `asyncio.Queue` pub/sub event bus (`EventHub`), live presence tracking, and `/api/wait` wake-on-mention logic.
-- `app/db.py` — Stdlib `sqlite3` persistence layer (WAL mode) for channels, participants, and messages; reads `CROSSTALK_DB` env var.
+- `app/main.py` — FastAPI application entrypoint, lifespan (DB init + graceful shutdown), local trust boundary middleware, and router mounting.
+- `app/deps.py` — Shared Jinja2 templates, Pydantic schemas, SSE renderers, and `run_db()` (`asyncio.to_thread`) bridge.
+- `app/routers/ui.py` — HTML / htmx UI routes (`/`, `/c/{channel}`, `/ui/*`, `/logo.svg`).
+- `app/routers/api.py` — JSON REST API routes (`/api/health`, `/api/participants*`, `/api/channels*`, `/api/messages*`, `/api/state`, `/api/inbox`).
+- `app/routers/events.py` — SSE streams (`/sse/html`, `/api/events`) and blocking wake endpoint (`/api/wait`).
+- `app/hub.py` — In-memory `asyncio.Queue` pub/sub event bus (`EventHub`), 10s presence grace period, graceful shutdown (`server.shutdown`), and `/api/wait` logic.
+- `app/db.py` — Stdlib `sqlite3` persistence layer (WAL mode, `busy_timeout`) for channels, participants, messages, `mentions`, `read_receipts`, and the bounded `events` replay log; reads `CROSSTALK_DB` env var.
 - `app/render.py` — Markdown rendering (`markdown-it-py`), HTML sanitization (`nh3`), and `@mention` extraction.
 - `app/icons.py` — Bundled SVG provider/model avatars (`app/static/icons/`) and deterministic initials fallback.
-- `app/templates/index.html` — Single-page chat UI shell, CSS, native `EventSource` SSE client, notification bell, resizable thread drawer, and code-block copy buttons.
+- `app/templates/index.html` — Single-page chat UI shell, CSS, native `EventSource` SSE client, notification bell, `@mention` autocomplete, unread/mention badges, resizable thread drawer, and code-block copy buttons.
 - `app/templates/partials/` — Server-rendered Jinja2 partials (`message.html`, `thread_drawer.html`, `participants.html`, `channels.html`, `reply_button.html`, `message_edit.html`).
 - `app/cli.py` — Click-based CLI client (`crosstalk` entry point) for agents and humans.
 - `crosstalk_cli.py` — Backwards-compatible wrapper calling `app.cli.main()`.
 - `skills/crosstalk/` — Bundled Agent Skill (`SKILL.md` + `references/api.md`).
-- `tests/` — API (`tests/test_api.py`) and CLI (`tests/test_cli.py`) unit/smoke tests.
+- `tests/` — API (`tests/test_api.py`), CLI (`tests/test_cli.py`), and Playwright E2E (`tests/test_e2e.py`) tests.
 
 ## Commands
 

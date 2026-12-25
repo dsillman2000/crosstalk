@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
+        with:
+          enable-cache: true
+
+      - name: Sync dependencies
+        run: uv sync --dev
+
+      - name: Lint (ruff)
+        run: uv run ruff check .
+
+      - name: Unit & API tests (pytest)
+        run: uv run pytest -v --ignore=tests/test_e2e.py
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Inline JS syntax check
+        run: |
+          uv run python - <<'PY'
+          import os, re, subprocess, tempfile
+          from jinja2 import Environment, FileSystemLoader
+
+          env = Environment(loader=FileSystemLoader("app/templates"))
+          env.globals["render_avatar"] = lambda *a, **kw: ""
+          html = env.get_template("index.html").render(
+              active_channel={"name": "general", "description": "test"},
+              channels=[{"name": "general", "message_count": 1}],
+              messages=[],
+              latest_message_id=0,
+              latest_event_id=0,
+              read_receipts=[],
+              participants=[],
+          )
+          scripts = re.findall(r"<script>([\s\S]*?)</script>", html)
+          assert scripts, "Inline script not found in index.html"
+          with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
+              f.write(scripts[-1])
+              path = f.name
+          try:
+              res = subprocess.run(["node", "--check", path], capture_output=True, text=True)
+              if res.returncode != 0:
+                  raise SystemExit(res.stderr)
+              print("PASS: inline JS syntax valid")
+          finally:
+              os.unlink(path)
+          PY
+
+      - name: Install Playwright Chromium
+        run: uv run playwright install --with-deps chromium
+
+      - name: Playwright E2E tests
+        run: uv run pytest -v tests/test_e2e.py

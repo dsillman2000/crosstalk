@@ -465,6 +465,14 @@ def cmd_wait(
         kind=kind,
         context=context,
     )
+    if res.get("reason") == "shutdown":
+        click.echo(
+            f"[crosstalk] Server is shutting down. Reconnect once the server is back up:\n"
+            f"  {restart_cmd}",
+            err=True,
+        )
+        ctx.exit(75)
+
     click.echo(
         f"[crosstalk] Poller timed out with no new messages. "
         f"Restart your poller immediately (within 10s grace period to stay online):\n"

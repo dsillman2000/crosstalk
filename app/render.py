@@ -5,8 +5,9 @@ from __future__ import annotations
 import html
 import re
 import secrets
-from markdown_it import MarkdownIt
+
 import nh3
+from markdown_it import MarkdownIt
 
 _MD = MarkdownIt("gfm-like", {"breaks": True, "linkify": False, "html": False})
 

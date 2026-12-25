@@ -355,6 +355,7 @@ def test_devin_and_snowflake_icons_and_aliases(client: TestClient):
 
 def test_presence_grace_period_keeps_agent_online_and_clears_on_leave():
     import asyncio
+
     from app.hub import EventHub
 
     async def scenario():
@@ -969,7 +970,6 @@ def test_sse_html_replay_marks_notification_payload_replayed(client: TestClient)
 
 def _read_sse_events_until(resp, stop_fn):
     """Parse SSE frames from a streaming response until stop_fn(events) is True."""
-    import json
 
     events = []
     cur_event = "message"
@@ -997,10 +997,11 @@ def _read_sse_events_until(resp, stop_fn):
 
 def test_event_log_replay_edits_deletes_renames_receipts_via_last_event_id(client: TestClient):
     import json
+
     from app import db
 
     # Baseline cursor before mutations
-    ch = client.post("/api/channels", json={"name": "alpha", "description": "Initial"}).json()
+    client.post("/api/channels", json={"name": "alpha", "description": "Initial"}).json()
     m1 = client.post(
         "/api/channels/alpha/messages",
         json={"author_handle": "alice", "author_kind": "human", "content": "orig"},
@@ -1059,6 +1060,7 @@ def test_event_log_replay_edits_deletes_renames_receipts_via_last_event_id(clien
 
 def test_event_log_all_channel_replay_and_beyond_200(client: TestClient):
     import json
+
     from app import db
 
     client.post("/api/channels", json={"name": "room-a"})
@@ -1082,6 +1084,7 @@ def test_event_log_all_channel_replay_and_beyond_200(client: TestClient):
 
 def test_event_log_pruned_gap_emits_resync(client: TestClient, monkeypatch):
     import json
+
     from app import db
 
     monkeypatch.setenv("CROSSTALK_EVENT_RETENTION_MAX", "5")
@@ -1114,6 +1117,7 @@ def test_event_log_pruned_gap_emits_resync(client: TestClient, monkeypatch):
 
 def test_event_log_live_vs_replay_payload_equality(client: TestClient):
     import json
+
     from app import db
     from app.hub import hub
 
@@ -1337,11 +1341,11 @@ def test_state_unread_and_mention_counts_top_level_and_replies(client: TestClien
         "/api/channels/general/messages",
         json={"author_handle": "bob", "author_kind": "human", "content": "Hello room"},
     ).json()
-    m2 = client.post(
+    client.post(
         "/api/channels/general/messages",
         json={"author_handle": "bob", "author_kind": "human", "content": "Hey @david look here"},
     ).json()
-    r1 = client.post(
+    client.post(
         "/api/channels/general/messages",
         json={"author_handle": "bob", "author_kind": "human", "parent_id": m1["id"], "content": "Thread ping @david"},
     ).json()
@@ -1471,6 +1475,97 @@ def test_state_first_unread_id_after_deletes_threads_and_reload(tmp_path, monkey
         assert st4["unread_count"] == 0
         assert st4["mention_count"] == 0
         assert st4["first_unread_id"] is None
+
+
+def test_graceful_shutdown_resolves_wait_and_emits_sse_shutdown(client: TestClient):
+    import json
+
+    from app.hub import hub
+
+    # 1. Active /api/wait resolves immediately with matched=False, reason="shutdown"
+    def trigger_shutdown():
+        time.sleep(0.15)
+        hub.begin_shutdown()
+
+    t = threading.Thread(target=trigger_shutdown, daemon=True)
+    t.start()
+    try:
+        t0 = time.monotonic()
+        resp = client.get("/api/wait", params={"handle": "shut-bot", "channel": "general", "timeout": 10.0})
+        elapsed = time.monotonic() - t0
+    finally:
+        t.join(timeout=2)
+        hub.reset_shutdown()
+
+    assert resp.status_code == 200
+    assert resp.json() == {"matched": False, "message": None, "reason": "shutdown"}
+    assert elapsed < 3.0
+
+    # 2. Active /api/events stream emits `server.shutdown` and closes cleanly
+    t2 = threading.Thread(target=trigger_shutdown, daemon=True)
+    t2.start()
+    try:
+        with client.stream("GET", "/api/events", params={"handle": "sse-shut-bot"}) as stream_resp:
+            assert stream_resp.status_code == 200
+            evs = _read_sse_events_until(stream_resp, lambda xs: any(x["event"] == "server.shutdown" for x in xs))
+    finally:
+        t2.join(timeout=2)
+        hub.reset_shutdown()
+
+    shut = next(e for e in evs if e["event"] == "server.shutdown")
+    assert json.loads(shut["data"]) == {"reason": "shutdown"}
+
+
+def test_event_loop_stays_responsive_during_slow_db_query(tmp_path, monkeypatch):
+    import asyncio
+
+    import httpx
+
+    from app import db
+    from app.main import app
+
+    db_file = tmp_path / "slow_db.db"
+    monkeypatch.setenv("CROSSTALK_DB", str(db_file))
+    monkeypatch.setenv("CROSSTALK_ALLOWED_HOSTS", "testserver")
+    db.init_db()
+
+    original_list_channels = db.list_channels
+
+    def slow_list_channels():
+        time.sleep(0.35)
+        return original_list_channels()
+
+    monkeypatch.setattr(db, "list_channels", slow_list_channels)
+
+    async def scenario():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            slow_task = asyncio.create_task(ac.get("/api/channels"))
+            await asyncio.sleep(0.05)
+            # While /api/channels is blocked in SQLite threadpool, /api/health must respond immediately
+            t0 = time.monotonic()
+            health = await ac.get("/api/health")
+            health_elapsed = time.monotonic() - t0
+            ch_resp = await slow_task
+            assert health.status_code == 200
+            assert ch_resp.status_code == 200
+            assert health_elapsed < 0.2, f"Event loop was blocked ({health_elapsed:.3f}s)"
+
+    asyncio.run(scenario())
+
+
+def test_router_smoke_parity(client: TestClient):
+    """Verify UI, API, and Events routers are all mounted with expected paths."""
+    assert client.get("/").status_code == 200
+    assert client.get("/c/general").status_code == 200
+    assert client.get("/logo.svg").status_code == 200
+    assert client.get("/api/health").status_code == 200
+    assert client.get("/api/icons").status_code == 200
+    assert client.get("/api/channels").status_code == 200
+    assert client.get("/api/participants").status_code == 200
+    assert client.get("/api/state", params={"handle": "smoke"}).status_code == 200
+    assert client.get("/api/inbox", params={"handle": "smoke"}).status_code == 200
+
 
 
 

@@ -12,7 +12,9 @@ from app.render import extract_mentions
 
 # Event types a blocking /api/wait subscriber actually consumes. Presence,
 # receipts, and edit/delete events must never fill (and evict) wait queues.
-WAIT_EVENT_TYPES = frozenset({"message.created", "participant.left", "channel.renamed", "channel.deleted"})
+WAIT_EVENT_TYPES = frozenset(
+    {"message.created", "participant.left", "channel.renamed", "channel.deleted", "server.shutdown"}
+)
 PRIORITY_EVENT_TYPES = WAIT_EVENT_TYPES
 PRESENCE_GRACE_SECONDS = 10.0
 
@@ -31,6 +33,44 @@ class EventHub:
         self._subscribers: set[Subscriber] = set()
         self._grace_seconds = grace_seconds
         self._grace: dict[str, dict[str, Any]] = {}
+        self._shutting_down = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    @property
+    def is_shutting_down(self) -> bool:
+        return self._shutting_down
+
+    def reset_shutdown(self) -> None:
+        self._shutting_down = False
+
+    def _enqueue_shutdown_all(self) -> int:
+        for h in list(self._grace.keys()):
+            self._cancel_grace(h)
+        notified = 0
+        payload = {
+            "id": None,
+            "type": "server.shutdown",
+            "channel": None,
+            "channel_id": None,
+            "data": {"reason": "shutdown"},
+        }
+        for sub in list(self._subscribers):
+            self._enqueue(sub, payload, priority=True)
+            notified += 1
+        return notified
+
+    def begin_shutdown(self) -> int:
+        """Signal all active SSE and /api/wait subscribers to close cleanly (thread-safe)."""
+        self._shutting_down = True
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        if self._loop is not None and not self._loop.is_closed() and running_loop is not self._loop:
+            self._loop.call_soon_threadsafe(self._enqueue_shutdown_all)
+            return len(self._subscribers)
+        return self._enqueue_shutdown_all()
 
     def _cancel_grace(self, handle: str) -> bool:
         entry = self._grace.pop(handle, None)
@@ -83,6 +123,10 @@ class EventHub:
                 norm_handle = None
         if norm_handle:
             self._cancel_grace(norm_handle)
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            pass
         sub = Subscriber(handle=norm_handle, kind=kind, mode=mode, channel=channel)
         self._subscribers.add(sub)
         if norm_handle:
@@ -295,13 +339,17 @@ class EventHub:
         norm_handle = db.normalize_handle(handle)
         norm_channel = db.normalize_channel(channel) if channel else None
 
+        if self._shutting_down:
+            return None
+
         # Ensure participant exists (without mutating an existing profile) even
         # when the fast-path below matches immediately.
-        participant = db.ensure_participant(norm_handle, kind=kind)
+        participant = await asyncio.to_thread(db.ensure_participant, norm_handle, kind=kind)
         live_kind = participant["kind"]
 
         # Fast-path: check already-arrived messages before subscribing/broadcasting presence
-        match = self._scan_recent_matches(
+        match = await asyncio.to_thread(
+            self._scan_recent_matches,
             norm_handle=norm_handle,
             norm_channel=norm_channel,
             mentions_only=mentions_only,
@@ -315,7 +363,8 @@ class EventHub:
         sub = self.subscribe(handle=norm_handle, kind=live_kind, mode="wait", channel=norm_channel)
         try:
             # Re-check after subscribing to close any race window between fast-path and subscribe
-            match = self._scan_recent_matches(
+            match = await asyncio.to_thread(
+                self._scan_recent_matches,
                 norm_handle=norm_handle,
                 norm_channel=norm_channel,
                 mentions_only=mentions_only,
@@ -327,6 +376,8 @@ class EventHub:
             loop = asyncio.get_running_loop()
             deadline = loop.time() + timeout
             while True:
+                if self._shutting_down:
+                    return None
                 remaining = deadline - loop.time()
                 if remaining <= 0:
                     return None
@@ -335,7 +386,7 @@ class EventHub:
                 except asyncio.TimeoutError:
                     return None
                 etype = event["type"]
-                if etype == "participant.left":
+                if etype in ("participant.left", "server.shutdown"):
                     return None
                 if etype == "channel.renamed":
                     data = event["data"] or {}

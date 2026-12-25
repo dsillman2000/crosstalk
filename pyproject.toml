@@ -22,7 +22,17 @@ crosstalk-server = "app.main:run"
 dev = [
     "pytest>=8.0.0",
     "httpx>=0.28.0",
+    "ruff>=0.8.0",
+    "playwright>=1.49.0",
 ]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+ignore = ["E501"]
 
 [build-system]
 requires = ["hatchling"]
