@@ -1,0 +1,55 @@
+app/templates/partials/message_edit.html
+  s_350ae2edc84263::t_ab4484b492993f 1-2,7-8,10,16-17
+app/templates/partials/thread_drawer.html
+  s_350ae2edc84263::t_5a944af3923fe3 27,35,37,43,51,63
+app/templates/partials/message.html
+  s_350ae2edc84263::t_d3d631739fb18d 1-2,14-19,34-35
+app/cli.py
+  s_350ae2edc84263::t_7aa99c01b178ea 50-55
+  s_350ae2edc84263::t_01fe2aeae1c2bf 225,227-228
+  s_350ae2edc84263::t_dc70fe417e19b5 381-383
+  s_350ae2edc84263::t_616f8b596df159 100,108,117-118
+  s_350ae2edc84263::t_a0cee922139dcf 317-318
+app/templates/index.html
+  s_350ae2edc84263::t_9b4746ae205114 1243
+  s_350ae2edc84263::t_4d3ea60b078a64 1756-1757
+  s_350ae2edc84263::t_656c83e387eb7d 797-800
+  s_350ae2edc84263::t_c5a8b8532f7a8d 1495
+  s_350ae2edc84263::t_424c1194dc752a 1619,1624
+  s_350ae2edc84263::t_ba28a70bf8cb20 2514,2519-2525,2533-2540
+  s_350ae2edc84263::t_b2b883125fc139 1232
+  s_350ae2edc84263::t_fef72c0591ddcd 1889-1902
+  s_350ae2edc84263::t_63137df3812bfb 1776-1779
+  s_350ae2edc84263::t_9cdc12cb9ae1e9 1255
+  s_350ae2edc84263::t_648495b07859ff 1991-1992
+  s_350ae2edc84263::t_6cca82c8a1dbbb 1378-1417
+  s_350ae2edc84263::t_6f3657f4d25209 1444,1446-1447
+  s_350ae2edc84263::t_afd4a74d3c8f7a 2505
+  s_350ae2edc84263::t_13459becc59d2b 2553-2589
+  s_350ae2edc84263::t_57c518e42779d6 2480,2483,2488-2490
+  s_350ae2edc84263::t_273471a921848c 2462-2470
+  s_350ae2edc84263::t_4be6f9fbebbb4a 2504
+tests/test_cli.py
+  s_350ae2edc84263::t_3a8a4353e3a1b3 77-84
+  s_350ae2edc84263::t_7254e74f9b04c0 162-166
+  s_350ae2edc84263::t_7aa50b583299ff 131-161,167-168
+  s_350ae2edc84263::t_109417068cb58f 85
+app/templates/partials/participants.html
+  s_350ae2edc84263::t_52eb39c26f7df6 3-4,6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "92ec002923721d915f9d987a9694ac74db0a6145",
+  "prompts": {},
+  "sessions": {
+    "s_350ae2edc84263": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "",
+        "model": "unknown"
+      },
+      "human_author": "dsillman2000 <dsillman2000@yahoo.com>"
+    }
+  }
+}
