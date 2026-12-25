@@ -795,6 +795,19 @@
       line-height: 1.35;
     }
     .notif-permission-note[hidden] { display: none; }
+    .chan-menu-control {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+    .chan-menu-trigger {
+      width: 30px;
+      padding: 0;
+      justify-content: center;
+    }
+    .chan-menu-link {
+      text-decoration: none;
+    }
 
     .messages-scroll {
       flex: 1;
@@ -1505,6 +1518,51 @@
         <span class="channel-desc">{{ active_channel.description }}</span>
         {% endif %}
         <div class="channel-header-actions" id="notif-control">
+          <div class="chan-menu-control" id="chan-menu-control">
+            <button type="button"
+                    id="chan-menu-trigger"
+                    class="notif-trigger chan-menu-trigger"
+                    aria-haspopup="menu"
+                    aria-expanded="false"
+                    onclick="toggleChanMenu(event)"
+                    title="Channel actions">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="4" y1="7" x2="20" y2="7"></line>
+                <line x1="4" y1="12" x2="20" y2="12"></line>
+                <line x1="4" y1="17" x2="20" y2="17"></line>
+              </svg>
+            </button>
+            <div id="chan-menu" class="notif-menu" role="menu" hidden>
+              <div class="notif-menu-header">Export #{{ active_channel.name }}</div>
+              <a class="notif-option chan-menu-link" role="menuitem" download
+                 href="/api/channels/{{ active_channel.name }}/export?format=jsonl&amp;include_threads=true"
+                 onclick="closeChanMenu()">
+                <svg class="notif-option-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                  <polyline points="7 10 12 15 17 10"></polyline>
+                  <line x1="12" y1="15" x2="12" y2="3"></line>
+                </svg>
+                <span class="notif-option-text">
+                  <span class="notif-option-title">Download transcript (.jsonl)</span>
+                  <span class="notif-option-desc">JSON Lines export</span>
+                </span>
+              </a>
+              <a class="notif-option chan-menu-link" role="menuitem" download
+                 href="/api/channels/{{ active_channel.name }}/export?format=markdown&amp;include_threads=true"
+                 onclick="closeChanMenu()">
+                <svg class="notif-option-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                  <polyline points="14 2 14 8 20 8"></polyline>
+                  <line x1="12" y1="18" x2="12" y2="12"></line>
+                  <polyline points="9 15 12 18 15 15"></polyline>
+                </svg>
+                <span class="notif-option-text">
+                  <span class="notif-option-title">Download transcript (.md)</span>
+                  <span class="notif-option-desc">Markdown export</span>
+                </span>
+              </a>
+            </div>
+          </div>
           <button type="button"
                   id="notif-trigger"
                   class="notif-trigger"
@@ -2099,6 +2157,7 @@
       const trigger = document.getElementById("notif-trigger");
       if (!menu || !trigger) return;
       const opening = menu.hidden;
+      closeChanMenu();
       menu.hidden = !opening;
       trigger.setAttribute("aria-expanded", opening ? "true" : "false");
       if (opening) syncNotificationUI();
@@ -2107,6 +2166,24 @@
     function closeNotifMenu() {
       const menu = document.getElementById("notif-menu");
       const trigger = document.getElementById("notif-trigger");
+      if (menu) menu.hidden = true;
+      if (trigger) trigger.setAttribute("aria-expanded", "false");
+    }
+
+    function toggleChanMenu(evt) {
+      evt.stopPropagation();
+      const menu = document.getElementById("chan-menu");
+      const trigger = document.getElementById("chan-menu-trigger");
+      if (!menu || !trigger) return;
+      const opening = menu.hidden;
+      closeNotifMenu();
+      menu.hidden = !opening;
+      trigger.setAttribute("aria-expanded", opening ? "true" : "false");
+    }
+
+    function closeChanMenu() {
+      const menu = document.getElementById("chan-menu");
+      const trigger = document.getElementById("chan-menu-trigger");
       if (menu) menu.hidden = true;
       if (trigger) trigger.setAttribute("aria-expanded", "false");
     }
@@ -3224,6 +3301,7 @@
         const backdrop = document.getElementById("settings-backdrop");
         if (backdrop && !backdrop.hidden) closeSettings();
         closeNotifMenu();
+        closeChanMenu();
       }
     });
 
@@ -3231,6 +3309,10 @@
       const control = document.getElementById("notif-control");
       if (control && !control.contains(evt.target)) {
         closeNotifMenu();
+      }
+      const chanControl = document.getElementById("chan-menu-control");
+      if (chanControl && !chanControl.contains(evt.target)) {
+        closeChanMenu();
       }
     });
 
