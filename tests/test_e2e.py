@@ -58,10 +58,17 @@ def live_server(tmp_path):
             proc.kill()
 
 
+def _launch_browser(p):
+    try:
+        return p.chromium.launch()
+    except Exception:
+        return p.chromium.launch(channel="chrome")
+
+
 def test_e2e_live_sse_message_autocomplete_and_copy_button(live_server: str):
     with playwright_sync.sync_playwright() as p:
         try:
-            browser = p.chromium.launch()
+            browser = _launch_browser(p)
         except Exception as exc:
             pytest.skip(f"Chromium browser not installed locally: {exc}")
         try:
@@ -98,5 +105,49 @@ def test_e2e_live_sse_message_autocomplete_and_copy_button(live_server: str):
             assert page.locator("#mention-popover-list", has_text="@devin-bot").is_visible()
             composer.press("Tab")
             assert composer.input_value().startswith("@devin-bot ")
+        finally:
+            browser.close()
+
+
+def test_e2e_composer_send_history_recall(live_server: str):
+    with playwright_sync.sync_playwright() as p:
+        try:
+            browser = _launch_browser(p)
+        except Exception as exc:
+            pytest.skip(f"Chromium browser not installed locally: {exc}")
+        try:
+            page = browser.new_page()
+            page.goto(live_server, wait_until="domcontentloaded")
+            page.locator("#sse-status", has_text="live").wait_for(timeout=10000)
+
+            composer = page.locator("#main-textarea")
+            for text in ("history one", "history two"):
+                composer.fill(text)
+                composer.press("Enter")
+                page.locator("#messages-list", has_text=text).wait_for(timeout=10000)
+                assert composer.input_value() == ""
+
+            composer.click()
+            composer.press("ArrowUp")
+            assert composer.input_value() == "history two"
+            composer.press("ArrowUp")
+            assert composer.input_value() == "history one"
+            composer.press("ArrowDown")
+            assert composer.input_value() == "history two"
+            composer.press("ArrowDown")
+            assert composer.input_value() == ""
+
+            page.locator("#messages-list .message-card", has_text="history one").locator(".reply-btn").click()
+            thread_composer = page.locator("#thread-drawer .thread-composer textarea")
+            thread_composer.wait_for(timeout=5000)
+            thread_composer.fill("thread reply")
+            thread_composer.press("Enter")
+            page.locator("#thread-drawer .thread-replies", has_text="thread reply").wait_for(timeout=10000)
+
+            thread_composer.click()
+            thread_composer.press("ArrowUp")
+            assert thread_composer.input_value() == "thread reply"
+            thread_composer.press("ArrowDown")
+            assert thread_composer.input_value() == ""
         finally:
             browser.close()

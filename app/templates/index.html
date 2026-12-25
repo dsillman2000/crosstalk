@@ -2759,6 +2759,7 @@
     }
 
     document.addEventListener("input", (evt) => {
+      resetSendHistoryNavigation(evt.target);
       if (isMentionTextarea(evt.target)) {
         updateMentionAutocomplete(evt.target);
       }
@@ -2788,10 +2789,105 @@
       }
     });
 
+    const SEND_HISTORY_LIMIT = 50;
+    const sendHistoryNav = new WeakMap();
+
+    function composerHistoryScope(textarea) {
+      const form = textarea.closest("form");
+      if (!form) return "composer";
+      const channel = form.querySelector('input[name="channel_name"]')?.value || ACTIVE_CHANNEL;
+      const parentId = form.querySelector('input[name="parent_id"]')?.value;
+      return parentId ? `thread:${channel}:${parentId}` : `channel:${channel}`;
+    }
+
+    function sendHistoryStorageKey(textarea) {
+      const { handle } = getIdentity();
+      return `crosstalk_send_history:${handle}:${composerHistoryScope(textarea)}`;
+    }
+
+    function readSendHistory(key) {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(key) || "[]");
+        return Array.isArray(parsed) ? parsed.filter((item) => typeof item === "string") : [];
+      } catch {
+        return [];
+      }
+    }
+
+    function writeSendHistory(key, items) {
+      try {
+        localStorage.setItem(key, JSON.stringify(items.slice(0, SEND_HISTORY_LIMIT)));
+      } catch {}
+    }
+
+    function resetSendHistoryNavigation(textarea) {
+      if (textarea) sendHistoryNav.delete(textarea);
+    }
+
+    function recordComposerSend(textarea, content) {
+      const text = typeof content === "string" ? content : "";
+      if (!text.trim()) return;
+      const key = sendHistoryStorageKey(textarea);
+      const items = readSendHistory(key).filter((item) => item !== text);
+      writeSendHistory(key, [text, ...items]);
+      resetSendHistoryNavigation(textarea);
+    }
+
+    function handleSendHistoryKey(evt) {
+      const ta = evt.target;
+      if (!ta || ta.tagName !== "TEXTAREA" || ta.closest(".edit-form")) return false;
+      if (evt.key !== "ArrowUp" && evt.key !== "ArrowDown") return false;
+      if (evt.shiftKey || evt.ctrlKey || evt.metaKey || evt.altKey) return false;
+      if (ta.selectionStart !== ta.selectionEnd) return false;
+
+      const pos = ta.selectionStart;
+      const before = ta.value.slice(0, pos);
+      const after = ta.value.slice(pos);
+      const isUp = evt.key === "ArrowUp";
+      if (isUp ? before.includes("\n") : after.includes("\n")) return false;
+
+      const key = sendHistoryStorageKey(ta);
+      const items = readSendHistory(key);
+      if (!items.length) return false;
+
+      let state = sendHistoryNav.get(ta);
+      if (!state || state.key !== key) {
+        state = { key, index: -1, draft: ta.value, active: false };
+        sendHistoryNav.set(ta, state);
+      }
+
+      if (isUp) {
+        if (state.active) {
+          state.index = Math.min(state.index + 1, items.length - 1);
+        } else {
+          state.draft = ta.value;
+          state.index = 0;
+          state.active = true;
+        }
+        ta.value = items[state.index];
+      } else {
+        if (!state.active) return false;
+        if (state.index <= 0) {
+          ta.value = state.draft;
+          sendHistoryNav.delete(ta);
+        } else {
+          state.index -= 1;
+          ta.value = items[state.index];
+        }
+      }
+
+      evt.preventDefault();
+      const end = ta.value.length;
+      ta.setSelectionRange(end, end);
+      ta.focus();
+      return true;
+    }
+
     function handleComposerKey(evt) {
       // Don't hijack Enter while an IME composition (e.g. CJK input) is in flight.
       if (evt.isComposing) return;
       if (handleMentionKeydown(evt)) return;
+      if (handleSendHistoryKey(evt)) return;
       if (evt.key === "Enter" && !evt.shiftKey) {
         evt.preventDefault();
         const form = evt.target.closest("form");
@@ -3457,7 +3553,10 @@
       const status = ctx.response && ctx.response.status;
       if (status >= 200 && status < 400) {
         const ta = form.querySelector("textarea");
-        if (ta) ta.value = "";
+        if (ta) {
+          recordComposerSend(ta, ta.value);
+          ta.value = "";
+        }
         setComposerError(form, "");
       } else {
         let detail = "";
