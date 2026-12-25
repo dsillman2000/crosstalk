@@ -1,0 +1,25 @@
+app/templates/index.html
+  s_acad8eda2190f2::t_5506d975875d82 2160,2173-2186,2189
+  s_acad8eda2190f2::t_2942138772a974 1521-1565
+  s_acad8eda2190f2::t_b4d48210a8a617 3304,3313-3315
+  s_acad8eda2190f2::t_1bce1ff1664b3c 798-810
+  s_acad8eda2190f2::t_7445378df349c9 2187-2188
+  s_acad8eda2190f2::t_75c16233c3eaad 2190
+  s_acad8eda2190f2::t_02e397d83965c1 3316
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "45830a641b6fc15d7d8977ed567d5ea8ef6dec4c",
+  "prompts": {},
+  "sessions": {
+    "s_acad8eda2190f2": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "bubble-oyster",
+        "model": "unknown"
+      },
+      "human_author": "dsillman2000 <dsillman2000@yahoo.com>"
+    }
+  }
+}
