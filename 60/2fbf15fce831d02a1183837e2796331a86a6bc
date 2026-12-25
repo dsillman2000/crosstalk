@@ -1,0 +1,29 @@
+app/main.py
+  s_350ae2edc84263::t_7f85e9b72f1fb3 23
+  s_350ae2edc84263::t_c3ff156329a194 49-73,159-163,208,219,529-531,663-688,696,711-712,797-798,815-819,855-857
+tests/test_api.py
+  s_350ae2edc84263::t_1fbc0b57d910bf 365-371,400,405
+  s_350ae2edc84263::t_7f85e9b72f1fb3 29-33
+  s_350ae2edc84263::t_dad8ddcaf98767 355-364,372-399,401-404,406-409
+app/static/crosstalk.svg
+  s_350ae2edc84263::t_7f85e9b72f1fb3 1-29
+skills/crosstalk/SKILL.md
+  s_350ae2edc84263::t_1fbc0b57d910bf 74,77-78,80-83
+  s_350ae2edc84263::t_d904060bf5b715 26,29,51-52,61,103,106
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "602fbf15fce831d02a1183837e2796331a86a6bc",
+  "prompts": {},
+  "sessions": {
+    "s_350ae2edc84263": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "",
+        "model": "unknown"
+      },
+      "human_author": "dsillman2000 <dsillman2000@yahoo.com>"
+    }
+  }
+}
