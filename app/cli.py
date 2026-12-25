@@ -378,6 +378,10 @@ def cmd_listen(
                     data_lines.append(line[5:].lstrip(" "))
     except KeyboardInterrupt:
         ctx.exit(0)
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")
+        click.echo(f"HTTP {e.code}: {detail}", err=True)
+        ctx.exit(1)
     except urllib.error.URLError as e:
         click.echo(f"Cannot reach Crosstalk server at {ctx.obj['url']}: {e.reason}", err=True)
         ctx.exit(1)

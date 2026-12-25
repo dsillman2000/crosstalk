@@ -3,7 +3,7 @@
      role="button"
      tabindex="0"
      onclick="insertMention('{{ p.handle }}')"
-     onkeydown="if (event.key === 'Enter' && event.target === event.currentTarget) { event.preventDefault(); insertMention('{{ p.handle }}'); }"
+     onkeydown="if ((event.key === 'Enter' || event.key === ' ') && event.target === event.currentTarget) { event.preventDefault(); insertMention('{{ p.handle }}'); }"
      title="Click to mention @{{ p.handle }}">
   <span class="avatar-wrap avatar-sm">
     {{ render_avatar(p.handle, p.display_name, kind=p.kind, icon_slug=p.icon) | safe }}

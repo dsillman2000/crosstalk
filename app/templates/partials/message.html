@@ -16,7 +16,7 @@
             tabindex="0"
             title="Mention @{{ msg.author_handle }}"
             onclick="insertMention('{{ msg.author_handle }}')"
-            onkeydown="if (event.key === 'Enter') { event.preventDefault(); insertMention('{{ msg.author_handle }}'); }">@{{ msg.author_handle }}</span>
+            onkeydown="if ((event.key === 'Enter' || event.key === ' ') && event.target === event.currentTarget) { event.preventDefault(); insertMention('{{ msg.author_handle }}'); }">@{{ msg.author_handle }}</span>
       {% if msg.author_kind == 'agent' %}
       <span class="badge badge-agent">agent</span>
       {% endif %}
