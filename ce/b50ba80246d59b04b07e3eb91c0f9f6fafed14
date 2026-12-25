@@ -1,0 +1,50 @@
+.github/workflows/ci.yml
+  h_4cc74772b10fd4 1-74
+AGENTS.md
+  h_4cc74772b10fd4 7-13,16,21
+README.md
+  h_4cc74772b10fd4 111-118
+app/cli.py
+  h_4cc74772b10fd4 468-475
+app/db.py
+  h_4cc74772b10fd4 71-84
+app/deps.py
+  h_4cc74772b10fd4 1-390
+app/hub.py
+  h_4cc74772b10fd4 15-17,36-73,126-129,342-344,347,351-352,366-367,379-380,389
+app/main.py
+  h_4cc74772b10fd4 1,9-10,12-13,15-17,22-28,104-106,123-129
+app/render.py
+  h_4cc74772b10fd4 8,10
+app/routers/__init__.py
+  h_4cc74772b10fd4 1
+app/routers/api.py
+  h_4cc74772b10fd4 1-310
+app/routers/events.py
+  h_4cc74772b10fd4 1-310
+app/routers/ui.py
+  h_4cc74772b10fd4 1-226
+pyproject.toml
+  h_4cc74772b10fd4 25-26,29-36
+skills/crosstalk/references/api.md
+  h_4cc74772b10fd4 77
+tests/test_api.py
+  h_4cc74772b10fd4 358,1000,1004,1063,1087,1120,1344,1348,1480-1570
+tests/test_cli.py
+  h_4cc74772b10fd4 161,180-186
+tests/test_e2e.py
+  h_4cc74772b10fd4 1-102
+uv.lock
+  h_4cc74772b10fd4 80,82,99,101,122-198,594-612,889-913
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ceb50ba80246d59b04b07e3eb91c0f9f6fafed14",
+  "prompts": {},
+  "humans": {
+    "h_4cc74772b10fd4": {
+      "author": "dsillman2000 <dsillman2000@yahoo.com>"
+    }
+  }
+}
