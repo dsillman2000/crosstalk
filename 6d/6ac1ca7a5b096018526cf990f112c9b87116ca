@@ -1,0 +1,26 @@
+tests/test_api.py
+  s_65a1b06c8cd61b::t_0f3be2216908c5 884-938
+app/templates/index.html
+  s_65a1b06c8cd61b::t_c549347af3cd1c 2541,2546-2551,2553
+  s_65a1b06c8cd61b::t_24bae8529fd36a 251-259,263-264,270-276,278-279,282-284,647-648,1132-1138
+app/main.py
+  s_65a1b06c8cd61b::t_0f5c68c1cb86c3 490-502,566
+app/templates/partials/channels.html
+  s_65a1b06c8cd61b::t_5d09ad3936abd5 2-6,10-27,29-30
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6d6ac1ca7a5b096018526cf990f112c9b87116ca",
+  "prompts": {},
+  "sessions": {
+    "s_65a1b06c8cd61b": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d55765915ffeU2zF9qgMAFmv3s",
+        "model": "deepseek-v4.1-flash"
+      },
+      "human_author": "dsillman2000 <dsillman2000@yahoo.com>"
+    }
+  }
+}
