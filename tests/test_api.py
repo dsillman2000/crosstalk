@@ -1723,6 +1723,166 @@ def test_room_export_jsonl_markdown_threads_empty_and_no_receipt_side_effects(cl
     assert client.get("/api/channels/general/read").json()["receipts"] == []
 
 
+def test_reactions_idempotent_counts_cascade_validation_and_sse_replay(client: TestClient):
+    import json
+
+    from app import db
+
+    m = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "Ship it?"},
+    ).json()
+    assert m["reactions"] == []
+    cursor = db.get_latest_event_id()
+
+    # Add reaction (idempotent on duplicate)
+    r1 = client.post(f"/api/messages/{m['id']}/reactions", json={"handle": "bob", "emoji": "👀"})
+    assert r1.status_code == 200
+    assert r1.json()["added"] is True
+    assert r1.json()["reactions"] == [{"emoji": "👀", "count": 1, "handles": ["bob"]}]
+
+    r1_dup = client.post(f"/api/messages/{m['id']}/reactions", json={"handle": "bob", "emoji": "👀"})
+    assert r1_dup.status_code == 200
+    assert r1_dup.json()["added"] is False
+    assert r1_dup.json()["reactions"] == [{"emoji": "👀", "count": 1, "handles": ["bob"]}]
+
+    # Second participant reacts with 👀 and ✅
+    client.post(f"/api/messages/{m['id']}/reactions", json={"handle": "alice", "emoji": "👀"})
+    client.post(f"/api/messages/{m['id']}/reactions", json={"handle": "alice", "emoji": "✅"})
+
+    msgs = client.get("/api/channels/general/messages").json()["messages"]
+    rx_by_emoji = {r["emoji"]: r for r in msgs[0]["reactions"]}
+    assert rx_by_emoji["👀"]["count"] == 2
+    assert set(rx_by_emoji["👀"]["handles"]) == {"alice", "bob"}
+    assert rx_by_emoji["✅"] == {"emoji": "✅", "count": 1, "handles": ["alice"]}
+
+    # Remove reaction (idempotent on second remove)
+    del1 = client.delete(f"/api/messages/{m['id']}/reactions/👀", params={"handle": "bob"})
+    assert del1.status_code == 200
+    assert del1.json()["removed"] is True
+    del2 = client.delete(f"/api/messages/{m['id']}/reactions/👀", params={"handle": "bob"})
+    assert del2.status_code == 200
+    assert del2.json()["removed"] is False
+
+    # Validation: invalid emoji -> 400, missing message -> 404
+    assert client.post(f"/api/messages/{m['id']}/reactions", json={"handle": "bob", "emoji": "not-emoji"}).status_code == 400
+    assert client.post(f"/api/messages/{m['id']}/reactions", json={"handle": "bob", "emoji": ""}).status_code == 400
+    assert client.post("/api/messages/999999/reactions", json={"handle": "bob", "emoji": "✅"}).status_code == 404
+    assert client.delete("/api/messages/999999/reactions/✅", params={"handle": "bob"}).status_code == 404
+
+    # UI toggle endpoint returns partial HTML
+    tog = client.post(f"/ui/messages/{m['id']}/reactions/toggle", data={"handle": "bob", "emoji": "❌"})
+    assert tog.status_code == 200
+    assert f'id="reactions-{m["id"]}"' in tog.text
+    assert "❌" in tog.text
+
+    # SSE event log replays reaction.added and reaction.removed
+    end_cursor = db.get_latest_event_id()
+    with client.stream("GET", "/api/events", params={"channel": "general", "after": cursor}) as resp:
+        assert resp.status_code == 200
+        evs = _read_sse_events_until(resp, lambda xs: any(x["id"] == str(end_cursor) for x in xs))
+    rx_kinds = [e["event"] for e in evs if e["event"].startswith("reaction.")]
+    assert "reaction.added" in rx_kinds
+    assert "reaction.removed" in rx_kinds
+    assert any(json.loads(e["data"])["emoji"] == "❌" for e in evs if e["event"] == "reaction.added")
+
+    # Deleting the message cascades reactions out of SQLite
+    client.delete(f"/api/messages/{m['id']}?author_handle=alice")
+    with db.connect() as conn:
+        cnt = conn.execute("SELECT COUNT(*) AS c FROM reactions WHERE message_id = ?", (m["id"],)).fetchone()["c"]
+    assert cnt == 0
+
+
+def test_message_kinds_validation_edit_replay_and_html_rendering(client: TestClient):
+    import json
+
+    from app import db
+
+    # Invalid kind -> 400
+    bad = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "hi", "kind": "invalid-kind"},
+    )
+    assert bad.status_code == 400
+
+    # Create task, poll, diff, artifact messages
+    t_msg = client.post(
+        "/api/channels/general/messages",
+        json={
+            "author_handle": "bot",
+            "author_kind": "agent",
+            "content": "Migrate DB",
+            "kind": "task",
+            "meta": {"status": "in_progress", "title": "DB Migration", "assignee": "bot"},
+        },
+    ).json()
+    assert t_msg["kind"] == "task"
+    assert t_msg["meta"]["status"] == "in_progress"
+
+    client.post(
+        "/api/channels/general/messages",
+        json={
+            "author_handle": "alice",
+            "author_kind": "human",
+            "content": "Vote below",
+            "kind": "poll",
+            "meta": {"question": "Lunch?", "options": ["Tacos", "Sushi"]},
+        },
+    )
+    client.post(
+        "/api/channels/general/messages",
+        json={
+            "author_handle": "bot",
+            "author_kind": "agent",
+            "content": "Proposed patch",
+            "kind": "diff",
+            "meta": {"file": "app/main.py", "diff": "-old\n+new"},
+        },
+    )
+    client.post(
+        "/api/channels/general/messages",
+        json={
+            "author_handle": "bot",
+            "author_kind": "agent",
+            "content": "Build output",
+            "kind": "artifact",
+            "meta": {"title": "Report", "type": "text/html", "url": "https://example.com/report.html"},
+        },
+    )
+
+    # Edit kind/meta and verify replay via /api/events
+    cursor = db.get_latest_event_id()
+    updated = client.patch(
+        f"/api/messages/{t_msg['id']}",
+        json={
+            "author_handle": "bot",
+            "content": "Migrate DB (done)",
+            "kind": "task",
+            "meta": {"status": "done", "title": "DB Migration"},
+        },
+    ).json()
+    assert updated["meta"]["status"] == "done"
+    end_cursor = db.get_latest_event_id()
+
+    with client.stream("GET", "/api/events", params={"channel": "general", "after": cursor}) as resp:
+        evs = _read_sse_events_until(resp, lambda xs: any(x["id"] == str(end_cursor) for x in xs))
+    upd = next(e for e in evs if e["event"] == "message.updated")
+    assert json.loads(upd["data"])["meta"]["status"] == "done"
+
+    # HTML rendering includes kind badges and structured cards
+    page = client.get("/c/general")
+    assert page.status_code == 200
+    assert "badge-kind-task" in page.text
+    assert "DB Migration" in page.text
+    assert "kind-card-poll" in page.text
+    assert "Tacos" in page.text
+    assert "kind-card-diff" in page.text
+    assert "app/main.py" in page.text
+    assert "kind-card-artifact" in page.text
+    assert "https://example.com/report.html" in page.text
+
+
+
 
 
 

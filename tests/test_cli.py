@@ -17,6 +17,8 @@ EXPECTED_COMMANDS = [
     "rename-channel",
     "delete-channel",
     "send",
+    "react",
+    "unreact",
     "edit",
     "delete",
     "messages",
@@ -273,3 +275,56 @@ def test_audit_and_export_cli_commands(tmp_path):
         assert "# #general" in text
         assert "\n---\n\n" in text
         assert "# #ops" in text
+
+
+def test_react_unreact_and_send_kind_cli_commands():
+    runner = CliRunner()
+    with patch("app.cli.request_json", return_value={"added": True, "emoji": "👀"}) as mock_req:
+        res = runner.invoke(cli, ["react", "--handle", "bot", "--message", "12", "--emoji", "👀"])
+        assert res.exit_code == 0
+        mock_req.assert_called_once_with(
+            "http://127.0.0.1:8000",
+            "POST",
+            "/api/messages/12/reactions",
+            body={"handle": "bot", "emoji": "👀"},
+        )
+
+    with patch("app.cli.request_json", return_value={"removed": True, "emoji": "👀"}) as mock_req:
+        res = runner.invoke(cli, ["unreact", "--handle", "bot", "--message", "12", "--emoji", "👀"])
+        assert res.exit_code == 0
+        mock_req.assert_called_once_with(
+            "http://127.0.0.1:8000",
+            "DELETE",
+            "/api/messages/12/reactions/%F0%9F%91%80",
+            params={"handle": "bot"},
+        )
+
+    with patch("app.cli.request_json", return_value={"id": 99, "kind": "task"}) as mock_req:
+        res = runner.invoke(
+            cli,
+            [
+                "send",
+                "--handle",
+                "bot",
+                "--kind",
+                "task",
+                "--meta",
+                '{"status":"open","title":"Fix bug"}',
+                "Working on it",
+            ],
+        )
+        assert res.exit_code == 0
+        mock_req.assert_called_once_with(
+            "http://127.0.0.1:8000",
+            "POST",
+            "/api/channels/general/messages",
+            body={
+                "author_handle": "bot",
+                "author_display_name": None,
+                "author_kind": "agent",
+                "content": "Working on it",
+                "parent_id": None,
+                "kind": "task",
+                "meta": {"status": "open", "title": "Fix bug"},
+            },
+        )

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sqlite3
+import unicodedata
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,6 +20,58 @@ _UNSET = object()
 DEFAULT_EVENT_RETENTION_MAX = 10000
 DEFAULT_EVENT_RETENTION_DAYS = 7.0
 CONTEXT_BODY_MAX_CHARS = 1000
+MESSAGE_KINDS = frozenset({"text", "task", "poll", "diff", "artifact"})
+MAX_META_JSON_BYTES = 32768
+
+
+def validate_message_kind(kind: str | None) -> str:
+    if kind is None:
+        return "text"
+    cleaned = kind.strip().lower()
+    if cleaned not in MESSAGE_KINDS:
+        allowed = ", ".join(sorted(MESSAGE_KINDS))
+        raise ValueError(f"Invalid message kind {kind!r}. Must be one of: {allowed}")
+    return cleaned
+
+
+def validate_message_meta(meta: dict[str, Any] | None) -> dict[str, Any]:
+    if meta is None:
+        return {}
+    if not isinstance(meta, dict):
+        raise ValueError("Message meta must be a JSON object")
+    encoded = json.dumps(meta).encode("utf-8")
+    if len(encoded) > MAX_META_JSON_BYTES:
+        raise ValueError(f"Message meta exceeds maximum size ({MAX_META_JSON_BYTES} bytes)")
+    return meta
+
+
+def validate_emoji(raw: str) -> str:
+    """Validate a single reaction emoji (allows 👀 ✅ ❌ and arbitrary single emoji, bounded length)."""
+    if not isinstance(raw, str):
+        raise ValueError("Emoji must be a string")
+    emoji = raw.strip()
+    if not emoji or len(emoji) > 16 or len(emoji.encode("utf-8")) > 32:
+        raise ValueError("Invalid emoji: must be non-empty and at most 16 characters")
+    # Reject whitespace, control chars, or plain ASCII letters/words
+    has_symbol = False
+    for ch in emoji:
+        cp = ord(ch)
+        if cp < 0x20 or ch.isspace():
+            raise ValueError(f"Invalid emoji: {raw!r}")
+        if ch in ("\u200d", "\ufe0f", "\ufe0e", "\u20e3"):
+            continue
+        cat = unicodedata.category(ch)
+        # Allow Unicode symbols/modifiers (So, Sk), keycap digits/symbols (#, *, 0-9) only with U+20E3
+        if cat in ("So", "Sk"):
+            has_symbol = True
+            continue
+        if ch in "#*0123456789" and "\u20e3" in emoji:
+            has_symbol = True
+            continue
+        raise ValueError(f"Invalid emoji: {raw!r}")
+    if not has_symbol:
+        raise ValueError(f"Invalid emoji: {raw!r}")
+    return emoji
 
 HANDLE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$")
 CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -110,6 +163,8 @@ def init_db() -> None:
                 parent_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,
                 author_handle TEXT NOT NULL,
                 content TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'text',
+                meta TEXT NOT NULL DEFAULT '{}',
                 created_at TEXT NOT NULL,
                 edited_at TEXT
             );
@@ -118,6 +173,17 @@ def init_db() -> None:
                 ON messages(channel_id, parent_id, id);
             CREATE INDEX IF NOT EXISTS idx_messages_parent_id
                 ON messages(parent_id, id);
+
+            CREATE TABLE IF NOT EXISTS reactions (
+                message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                handle TEXT NOT NULL,
+                emoji TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (message_id, handle, emoji)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_reactions_message_id
+                ON reactions(message_id);
 
             CREATE TABLE IF NOT EXISTS read_receipts (
                 channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
@@ -174,12 +240,17 @@ def init_db() -> None:
             """
         )
 
-        # Migrate existing DBs missing participants.icon / departed_at columns
+        # Migrate existing DBs missing participants.icon / departed_at or messages.kind / meta
         p_cols = {row["name"] for row in conn.execute("PRAGMA table_info(participants)").fetchall()}
         if "icon" not in p_cols:
             conn.execute("ALTER TABLE participants ADD COLUMN icon TEXT;")
         if "departed_at" not in p_cols:
             conn.execute("ALTER TABLE participants ADD COLUMN departed_at TEXT;")
+        m_cols = {row["name"] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
+        if "kind" not in m_cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'text';")
+        if "meta" not in m_cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN meta TEXT NOT NULL DEFAULT '{}';")
 
         # Migrate existing DBs where messages.author_handle had a FK to participants(handle)
         fks = conn.execute("PRAGMA foreign_key_list(messages)").fetchall()
@@ -1146,6 +1217,8 @@ def _message_select_sql(where_clause: str, order_clause: str = "ORDER BY m.id AS
             COALESCE(p.kind, 'human') AS author_kind,
             p.icon AS author_icon,
             m.content,
+            m.kind,
+            m.meta,
             m.created_at,
             m.edited_at,
             (SELECT COUNT(*) FROM messages r WHERE r.parent_id = m.id) AS reply_count
@@ -1158,10 +1231,69 @@ def _message_select_sql(where_clause: str, order_clause: str = "ORDER BY m.id AS
     """
 
 
+def _normalize_message_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    msg = dict(row)
+    raw_meta = msg.get("meta")
+    if isinstance(raw_meta, str):
+        try:
+            parsed = json.loads(raw_meta)
+            msg["meta"] = parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            msg["meta"] = {}
+    elif not isinstance(raw_meta, dict):
+        msg["meta"] = {}
+    msg["kind"] = msg.get("kind") or "text"
+    msg.setdefault("reactions", [])
+    return msg
+
+
+def _summarize_reactions_for_messages(
+    conn: sqlite3.Connection,
+    message_ids: list[int],
+) -> dict[int, list[dict[str, Any]]]:
+    if not message_ids:
+        return {}
+    placeholders = ",".join("?" for _ in message_ids)
+    rows = conn.execute(
+        f"""
+        SELECT message_id, emoji, handle
+        FROM reactions
+        WHERE message_id IN ({placeholders})
+        ORDER BY created_at ASC, handle ASC
+        """,
+        tuple(message_ids),
+    ).fetchall()
+    grouped: dict[int, dict[str, list[str]]] = {}
+    for r in rows:
+        mid = int(r["message_id"])
+        emoji = r["emoji"]
+        handle = r["handle"]
+        grouped.setdefault(mid, {}).setdefault(emoji, []).append(handle)
+    out: dict[int, list[dict[str, Any]]] = {}
+    for mid, by_emoji in grouped.items():
+        out[mid] = [
+            {"emoji": emoji, "count": len(handles), "handles": handles}
+            for emoji, handles in by_emoji.items()
+        ]
+    return out
+
+
+def _hydrate_messages(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+    msgs = [_normalize_message_row(r) for r in rows]
+    if not msgs:
+        return msgs
+    rx_map = _summarize_reactions_for_messages(conn, [int(m["id"]) for m in msgs])
+    for m in msgs:
+        m["reactions"] = rx_map.get(int(m["id"]), [])
+    return msgs
+
+
 def get_message(message_id: int) -> dict[str, Any] | None:
     with connect() as conn:
         row = conn.execute(_message_select_sql("WHERE m.id = ?"), (message_id,)).fetchone()
-        return dict(row) if row else None
+        if row is None:
+            return None
+        return _hydrate_messages(conn, [row])[0]
 
 
 def get_latest_message_id(channel_name: str) -> int:
@@ -1207,12 +1339,12 @@ def list_messages(
         if after is not None:
             sql = _message_select_sql(where_sql, "ORDER BY m.id ASC", "LIMIT ?")
             rows = conn.execute(sql, (*params, limit)).fetchall()
-            return [dict(r) for r in rows]
+            return _hydrate_messages(conn, rows)
         else:
             # Fetch the latest `limit` messages, then return in ascending chronological order
             sql = _message_select_sql(where_sql, "ORDER BY m.id DESC", "LIMIT ?")
             rows = conn.execute(sql, (*params, limit)).fetchall()
-            return [dict(r) for r in reversed(rows)]
+            return _hydrate_messages(conn, list(reversed(rows)))
 
 
 def list_messages_all_channels(
@@ -1234,7 +1366,7 @@ def list_messages_all_channels(
     sql = _message_select_sql(where_sql, "ORDER BY m.id ASC", "LIMIT ?")
     with connect() as conn:
         rows = conn.execute(sql, (*params, limit)).fetchall()
-        return [dict(r) for r in rows]
+        return _hydrate_messages(conn, rows)
 
 
 def create_message(
@@ -1246,6 +1378,8 @@ def create_message(
     author_display_name: str | None = None,
     author_kind: str = "human",
     author_icon: Any = _UNSET,
+    kind: str = "text",
+    meta: dict[str, Any] | None = None,
     return_event: bool = False,
 ) -> Any:
     text = content.strip()
@@ -1254,6 +1388,8 @@ def create_message(
     norm_channel = normalize_channel(channel_name)
     norm_handle = normalize_handle(author_handle)
     validated_icon = _validate_icon(author_kind, author_icon) if author_icon is not _UNSET else _UNSET
+    validated_kind = validate_message_kind(kind)
+    validated_meta = validate_message_meta(meta)
     now = utcnow()
 
     with connect() as conn:
@@ -1299,15 +1435,15 @@ def create_message(
 
         cur = conn.execute(
             """
-            INSERT INTO messages (channel_id, parent_id, author_handle, content, created_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO messages (channel_id, parent_id, author_handle, content, kind, meta, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (channel_id, parent_id, norm_handle, text, now),
+            (channel_id, parent_id, norm_handle, text, validated_kind, json.dumps(validated_meta), now),
         )
         msg_id = int(cur.lastrowid)
         _sync_message_mentions_in_tx(conn, msg_id, text)
         row = conn.execute(_message_select_sql("WHERE m.id = ?"), (msg_id,)).fetchone()
-        msg = dict(row)
+        msg = _hydrate_messages(conn, [row])[0]
         enriched = _enrich_message_payload(msg)
         ev = _append_event(
             conn,
@@ -1325,29 +1461,35 @@ def update_message(
     author_handle: str,
     content: str,
     *,
+    kind: Any = _UNSET,
+    meta: Any = _UNSET,
     return_event: bool = False,
 ) -> Any:
     text = content.strip()
     if not text:
         raise ValueError("Message content cannot be empty")
     norm_handle = normalize_handle(author_handle)
+    validated_kind = validate_message_kind(kind) if kind is not _UNSET and kind is not None else None
+    validated_meta = validate_message_meta(meta) if meta is not _UNSET and meta is not None else None
     now = utcnow()
     with connect() as conn:
         existing = conn.execute(
-            "SELECT id, author_handle FROM messages WHERE id = ?",
+            "SELECT id, author_handle, kind, meta FROM messages WHERE id = ?",
             (message_id,),
         ).fetchone()
         if existing is None:
             raise KeyError(f"Message {message_id} not found")
         if existing["author_handle"] != norm_handle:
             raise PermissionError("You can only edit your own messages")
+        new_kind = validated_kind if validated_kind is not None else existing["kind"]
+        new_meta = json.dumps(validated_meta) if validated_meta is not None else existing["meta"]
         conn.execute(
-            "UPDATE messages SET content = ?, edited_at = ? WHERE id = ?",
-            (text, now, message_id),
+            "UPDATE messages SET content = ?, kind = ?, meta = ?, edited_at = ? WHERE id = ?",
+            (text, new_kind, new_meta, now, message_id),
         )
         _sync_message_mentions_in_tx(conn, message_id, text)
         row = conn.execute(_message_select_sql("WHERE m.id = ?"), (message_id,)).fetchone()
-        msg = dict(row)
+        msg = _hydrate_messages(conn, [row])[0]
         enriched = _enrich_message_payload(msg)
         _append_audit(
             conn,
@@ -1355,7 +1497,7 @@ def update_message(
             actor_handle=norm_handle,
             channel_name=msg["channel_name"],
             target_id=str(msg["id"]),
-            metadata={"message_id": msg["id"], "parent_id": msg["parent_id"]},
+            metadata={"message_id": msg["id"], "parent_id": msg["parent_id"], "kind": msg["kind"]},
             created_at=now,
         )
         ev = _append_event(
@@ -1367,6 +1509,130 @@ def update_message(
             created_at=now,
         )
         return (enriched, ev) if return_event else msg
+
+
+def add_reaction(
+    message_id: int,
+    handle: str,
+    emoji: str,
+    *,
+    return_event: bool = False,
+) -> Any:
+    norm_handle = normalize_handle(handle)
+    clean_emoji = validate_emoji(emoji)
+    now = utcnow()
+    with connect() as conn:
+        msg_row = conn.execute(
+            """
+            SELECT m.id, m.channel_id, c.name AS channel_name
+            FROM messages m
+            JOIN channels c ON c.id = m.channel_id
+            WHERE m.id = ?
+            """,
+            (message_id,),
+        ).fetchone()
+        if msg_row is None:
+            raise KeyError(f"Message {message_id} not found")
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO reactions (message_id, handle, emoji, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (message_id, norm_handle, clean_emoji, now),
+        )
+        added = cur.rowcount > 0
+        reactions = _summarize_reactions_for_messages(conn, [message_id]).get(message_id, [])
+        payload = {
+            "message_id": message_id,
+            "channel_name": msg_row["channel_name"],
+            "handle": norm_handle,
+            "emoji": clean_emoji,
+            "reactions": reactions,
+        }
+        ev = (
+            _append_event(
+                conn,
+                kind="reaction.added",
+                payload=payload,
+                channel_id=int(msg_row["channel_id"]),
+                message_id=message_id,
+                created_at=now,
+            )
+            if added
+            else None
+        )
+        result = {**payload, "added": added}
+        return (result, ev) if return_event else result
+
+
+def remove_reaction(
+    message_id: int,
+    handle: str,
+    emoji: str,
+    *,
+    return_event: bool = False,
+) -> Any:
+    norm_handle = normalize_handle(handle)
+    clean_emoji = validate_emoji(emoji)
+    now = utcnow()
+    with connect() as conn:
+        msg_row = conn.execute(
+            """
+            SELECT m.id, m.channel_id, c.name AS channel_name
+            FROM messages m
+            JOIN channels c ON c.id = m.channel_id
+            WHERE m.id = ?
+            """,
+            (message_id,),
+        ).fetchone()
+        if msg_row is None:
+            raise KeyError(f"Message {message_id} not found")
+        cur = conn.execute(
+            "DELETE FROM reactions WHERE message_id = ? AND handle = ? AND emoji = ?",
+            (message_id, norm_handle, clean_emoji),
+        )
+        removed = cur.rowcount > 0
+        reactions = _summarize_reactions_for_messages(conn, [message_id]).get(message_id, [])
+        payload = {
+            "message_id": message_id,
+            "channel_name": msg_row["channel_name"],
+            "handle": norm_handle,
+            "emoji": clean_emoji,
+            "reactions": reactions,
+        }
+        ev = (
+            _append_event(
+                conn,
+                kind="reaction.removed",
+                payload=payload,
+                channel_id=int(msg_row["channel_id"]),
+                message_id=message_id,
+                created_at=now,
+            )
+            if removed
+            else None
+        )
+        result = {**payload, "removed": removed}
+        return (result, ev) if return_event else result
+
+
+def toggle_reaction(
+    message_id: int,
+    handle: str,
+    emoji: str,
+    *,
+    return_event: bool = False,
+) -> Any:
+    norm_handle = normalize_handle(handle)
+    clean_emoji = validate_emoji(emoji)
+    with connect() as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM reactions WHERE message_id = ? AND handle = ? AND emoji = ?",
+            (message_id, norm_handle, clean_emoji),
+        ).fetchone()
+    if exists is not None:
+        return remove_reaction(message_id, norm_handle, clean_emoji, return_event=return_event)
+    return add_reaction(message_id, norm_handle, clean_emoji, return_event=return_event)
 
 
 def delete_message(

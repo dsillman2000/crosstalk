@@ -16,6 +16,7 @@ from app.deps import (
     ParticipantIn,
     ParticipantLeaveIn,
     ParticipantRenameIn,
+    ReactionIn,
     ReadReceiptIn,
     enrich_message,
     enrich_receipt,
@@ -222,6 +223,8 @@ async def api_create_message(channel_name: str, body: MessageIn):
         "parent_id": body.parent_id,
         "author_display_name": body.author_display_name,
         "author_kind": body.author_kind,
+        "kind": body.kind,
+        "meta": body.meta,
     }
     if "author_icon" in body.model_fields_set:
         kwargs["author_icon"] = body.author_icon
@@ -251,9 +254,19 @@ async def api_create_message(channel_name: str, body: MessageIn):
 
 @router.patch("/api/messages/{message_id}")
 async def api_update_message(message_id: int, body: MessageUpdateIn):
+    kwargs: dict[str, Any] = {}
+    if "kind" in body.model_fields_set:
+        kwargs["kind"] = body.kind
+    if "meta" in body.model_fields_set:
+        kwargs["meta"] = body.meta
     try:
         enriched, ev = await run_db(
-            db.update_message, message_id, body.author_handle, body.content, return_event=True
+            db.update_message,
+            message_id,
+            body.author_handle,
+            body.content,
+            **kwargs,
+            return_event=True,
         )
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -264,6 +277,30 @@ async def api_update_message(message_id: int, body: MessageUpdateIn):
 
     publish_logged_event(ev, channel=enriched["channel_name"])
     return enriched
+
+
+@router.post("/api/messages/{message_id}/reactions")
+async def api_add_reaction(message_id: int, body: ReactionIn):
+    try:
+        result, ev = await run_db(db.add_reaction, message_id, body.handle, body.emoji, return_event=True)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    publish_logged_event(ev, channel=result["channel_name"])
+    return result
+
+
+@router.delete("/api/messages/{message_id}/reactions/{emoji}")
+async def api_remove_reaction(message_id: int, emoji: str, handle: str = Query(...)):
+    try:
+        result, ev = await run_db(db.remove_reaction, message_id, handle, emoji, return_event=True)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    publish_logged_event(ev, channel=result["channel_name"])
+    return result
 
 
 @router.delete("/api/messages/{message_id}")

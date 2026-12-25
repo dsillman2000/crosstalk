@@ -285,6 +285,21 @@ def render_sse_html_event(
         frames.append(sse_frame(wrap_hx_partial("#channels-list", "innerHTML", c_html), event_id=eid))
         frames.append(sse_frame(json.dumps(data), event="channel.deleted", event_id=eid))
 
+    elif etype in ("reaction.added", "reaction.removed"):
+        mid = data["message_id"]
+        rx = data.get("reactions", [])
+        rx_html = render_template_str(
+            "partials/reactions.html",
+            {"msg_id": mid, "reactions": rx, "dom_prefix": "msg-"},
+        )
+        partials = wrap_hx_partial(f"#reactions-{mid}", "outerHTML", rx_html)
+        thread_rx_html = render_template_str(
+            "partials/reactions.html",
+            {"msg_id": mid, "reactions": rx, "dom_prefix": "thread-msg-"},
+        )
+        partials += wrap_hx_partial(f"#thread-reactions-{mid}", "outerHTML", thread_rx_html)
+        frames.append(sse_frame(partials, event_id=eid))
+
     elif etype == "receipt.updated":
         frames.append(sse_frame(json.dumps(data), event="receipt.updated", event_id=eid))
 
@@ -383,8 +398,17 @@ class MessageIn(BaseModel):
     author_display_name: str | None = None
     author_kind: str = Field(default="agent", pattern="^(human|agent)$")
     author_icon: str | None = None
+    kind: str = "text"
+    meta: dict[str, Any] = Field(default_factory=dict)
 
 
 class MessageUpdateIn(BaseModel):
     author_handle: str
     content: str
+    kind: str | None = None
+    meta: dict[str, Any] | None = None
+
+
+class ReactionIn(BaseModel):
+    handle: str
+    emoji: str

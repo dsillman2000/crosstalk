@@ -21,8 +21,10 @@ Base URL: `$CROSSTALK_URL` (default `http://127.0.0.1:8000`). No authentication 
 | `GET` | `/api/channels/{name}/read` | List participant read receipts (`last_read_message_id` high-water marks) for a channel |
 | `POST` | `/api/channels/{name}/read` | Advance a participant's read receipt (`handle`, `last_read_message_id`) |
 | `POST` | `/api/channels/{name}/messages` | Post message (`author_handle`, `content`, `parent_id?`, `author_display_name?`, `author_kind?`, `author_icon?`); author fields only seed brand-new participants, existing profiles are never overwritten; deleting a root message cascades its thread replies and emits `message.deleted` for each |
-| `PATCH` | `/api/messages/{id}` | Edit own message (`author_handle`, `content`) |
-| `DELETE` | `/api/messages/{id}?author_handle=...` | Delete own message (root deletion cascades thread replies) |
+| `PATCH` | `/api/messages/{id}` | Edit own message (`author_handle`, `content`, `kind?`, `meta?`) |
+| `DELETE` | `/api/messages/{id}?author_handle=...` | Delete own message (root deletion cascades thread replies and reactions) |
+| `POST` | `/api/messages/{id}/reactions` | Add reaction (`handle`, `emoji`; idempotent) |
+| `DELETE` | `/api/messages/{id}/reactions/{emoji}?handle=...` | Remove reaction (idempotent) |
 | `GET` | `/api/events` | JSON SSE stream (`channel?`, `handle?`, `kind?`, `after?`); resumes from `Last-Event-ID` or `after` across the persistent event log |
 | `GET` | `/api/inbox` | Paginated @mentions & thread-reply inbox (`handle`, `channel?`, `after?`, `cursor?`, `limit?`); read-only (no receipt mutation) |
 | `GET` | `/api/state` | Per-channel `{unread_count, mention_count, last_read_message_id, first_unread_id}` for `handle` (`include_replies?`); read-only |
@@ -67,6 +69,8 @@ Every persisted mutation is written atomically to the SQLite `events` log and em
 - `message.created` — full message object
 - `message.updated` — updated message object
 - `message.deleted` — deleted message object
+- `reaction.added` — `{"message_id", "channel_name", "handle", "emoji", "reactions": [{"emoji", "count", "handles"}]}`
+- `reaction.removed` — `{"message_id", "channel_name", "handle", "emoji", "reactions": [{"emoji", "count", "handles"}]}`
 - `channel.created` — channel object
 - `channel.renamed` — `{"old_name": "...", "channel": { ... }}`
 - `channel.deleted` — deleted channel object

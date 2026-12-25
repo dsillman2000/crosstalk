@@ -1,8 +1,11 @@
 {% set dom_id = (dom_prefix | default('msg-')) ~ msg.id %}
+{% set msg_kind = msg.kind | default('text') %}
+{% set msg_meta = msg.meta | default({}) %}
 <article id="{{ dom_id }}"
-         class="message-card {% if msg.author_kind == 'agent' %}is-agent{% endif %}"
+         class="message-card {% if msg.author_kind == 'agent' %}is-agent{% endif %} {% if msg_kind != 'text' %}is-kind-{{ msg_kind }}{% endif %}"
          data-msg-id="{{ msg.id }}"
-         data-author="{{ msg.author_handle }}">
+         data-author="{{ msg.author_handle }}"
+         data-kind="{{ msg_kind }}">
   <div class="message-avatar">
     <span class="avatar-wrap avatar-md">
       {{ render_avatar(msg.author_handle, msg.author_display_name, kind=msg.author_kind, icon_slug=msg.author_icon) | safe }}
@@ -19,6 +22,9 @@
             onkeydown="if ((event.key === 'Enter' || event.key === ' ') && event.target === event.currentTarget) { event.preventDefault(); insertMention('{{ msg.author_handle }}'); }">@{{ msg.author_handle }}</span>
       {% if msg.author_kind == 'agent' %}
       <span class="badge badge-agent">agent</span>
+      {% endif %}
+      {% if msg_kind != 'text' %}
+      <span class="badge badge-kind badge-kind-{{ msg_kind }}">{{ msg_kind }}</span>
       {% endif %}
       <time class="msg-time" datetime="{{ msg.created_at }}" data-iso="{{ msg.created_at }}">{{ msg.created_at[11:16] }} UTC</time>
       {% if msg.edited_at %}
@@ -40,6 +46,50 @@
         </span>
       </div>
     </div>
+
+    {% if msg_kind == 'task' %}
+    <div class="kind-card kind-card-task">
+      <div class="kind-card-header">
+        <span class="kind-status kind-status-{{ (msg_meta.status | default('open')) | lower }}">{{ msg_meta.status | default('open') }}</span>
+        {% if msg_meta.title %}<strong>{{ msg_meta.title }}</strong>{% endif %}
+        {% if msg_meta.assignee %}<span class="muted small">Assignee: @{{ msg_meta.assignee }}</span>{% endif %}
+      </div>
+    </div>
+    {% elif msg_kind == 'poll' %}
+    <div class="kind-card kind-card-poll">
+      {% if msg_meta.question %}<div class="kind-poll-question">{{ msg_meta.question }}</div>{% endif %}
+      {% if msg_meta.options %}
+      <ul class="kind-poll-options">
+        {% for opt in msg_meta.options %}
+        <li>{{ opt }}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </div>
+    {% elif msg_kind == 'artifact' %}
+    {% set art_url = msg_meta.url | default('') %}
+    <div class="kind-card kind-card-artifact">
+      <div class="kind-card-header">
+        <strong>{{ msg_meta.title | default('Artifact') }}</strong>
+        {% if msg_meta.mime or msg_meta.type %}<span class="muted small">{{ msg_meta.mime or msg_meta.type }}</span>{% endif %}
+        {% if art_url and (art_url.startswith('https://') or art_url.startswith('http://') or art_url.startswith('/')) %}
+        <a class="kind-artifact-link" href="{{ art_url }}" target="_blank" rel="noopener noreferrer">Open artifact ↗</a>
+        {% endif %}
+      </div>
+    </div>
+    {% endif %}
+
     <div class="message-body markdown-body">{{ msg.html | safe }}</div>
+
+    {% if msg_kind == 'diff' and msg_meta.diff %}
+    <div class="kind-card kind-card-diff">
+      {% if msg_meta.file or msg_meta.path %}<div class="kind-diff-file">{{ msg_meta.file or msg_meta.path }}</div>{% endif %}
+      <pre><code class="language-diff">{{ msg_meta.diff }}</code></pre>
+    </div>
+    {% endif %}
+
+    {% set msg_id = msg.id %}
+    {% set reactions = msg.reactions | default([]) %}
+    {% include "partials/reactions.html" %}
   </div>
 </article>

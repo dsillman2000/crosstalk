@@ -174,20 +174,37 @@ def cmd_delete_channel(ctx: click.Context, channel: str) -> None:
 @cli.command("send")
 @click.option("--handle", required=True, help="Author handle.")
 @click.option("--name", default=None, help="Author display name.")
-@click.option("--kind", type=click.Choice(["agent", "human"]), default="agent", show_default=True)
+@click.option(
+    "--author-kind",
+    type=click.Choice(["agent", "human"]),
+    default="agent",
+    show_default=True,
+    help="Author kind (agent or human).",
+)
 @click.option("--icon", default=None, help="Agent logo slug (agents only).")
 @click.option("--channel", default="general", show_default=True, help="Target channel.")
 @click.option("--parent", type=int, default=None, help="Parent message ID for a thread reply.")
+@click.option(
+    "--kind",
+    "msg_kind",
+    type=click.Choice(["text", "task", "poll", "diff", "artifact"]),
+    default="text",
+    show_default=True,
+    help="Structured message kind.",
+)
+@click.option("--meta", "meta_json", default=None, help="JSON object metadata for structured message kinds.")
 @click.argument("message", nargs=-1, required=True)
 @click.pass_context
 def cmd_send(
     ctx: click.Context,
     handle: str,
     name: str | None,
-    kind: str,
+    author_kind: str,
     icon: str | None,
     channel: str,
     parent: int | None,
+    msg_kind: str,
+    meta_json: str | None,
     message: tuple[str, ...],
 ) -> None:
     """Post a message to a channel or thread (pass '-' to read from stdin)."""
@@ -197,17 +214,59 @@ def cmd_send(
     body: dict[str, Any] = {
         "author_handle": handle,
         "author_display_name": name,
-        "author_kind": kind,
+        "author_kind": author_kind,
         "content": content,
         "parent_id": parent,
     }
     if icon is not None:
         body["author_icon"] = icon
+    if msg_kind != "text":
+        body["kind"] = msg_kind
+    if meta_json is not None:
+        try:
+            parsed_meta = json.loads(meta_json)
+        except ValueError as e:
+            raise click.BadParameter(f"--meta must be valid JSON: {e}") from e
+        if not isinstance(parsed_meta, dict):
+            raise click.BadParameter("--meta must be a JSON object")
+        body["meta"] = parsed_meta
     res = request_json(
         ctx.obj["url"],
         "POST",
         f"/api/channels/{urllib.parse.quote(channel)}/messages",
         body=body,
+    )
+    click.echo(json.dumps(res, indent=2))
+
+
+@cli.command("react")
+@click.option("--handle", required=True, help="Participant handle.")
+@click.option("--message", "message_id", type=int, required=True, help="Target message ID.")
+@click.option("--emoji", required=True, help="Reaction emoji (e.g. 👀, ✅, ❌).")
+@click.pass_context
+def cmd_react(ctx: click.Context, handle: str, message_id: int, emoji: str) -> None:
+    """Add an emoji reaction to a message (idempotent)."""
+    res = request_json(
+        ctx.obj["url"],
+        "POST",
+        f"/api/messages/{message_id}/reactions",
+        body={"handle": handle, "emoji": emoji},
+    )
+    click.echo(json.dumps(res, indent=2))
+
+
+@cli.command("unreact")
+@click.option("--handle", required=True, help="Participant handle.")
+@click.option("--message", "message_id", type=int, required=True, help="Target message ID.")
+@click.option("--emoji", required=True, help="Reaction emoji to remove.")
+@click.pass_context
+def cmd_unreact(ctx: click.Context, handle: str, message_id: int, emoji: str) -> None:
+    """Remove an emoji reaction from a message (idempotent)."""
+    res = request_json(
+        ctx.obj["url"],
+        "DELETE",
+        f"/api/messages/{message_id}/reactions/{urllib.parse.quote(emoji)}",
+        params={"handle": handle},
     )
     click.echo(json.dumps(res, indent=2))
 

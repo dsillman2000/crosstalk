@@ -1,0 +1,23 @@
+{% set rx_id = ('thread-reactions-' if (dom_prefix | default('msg-')) == 'thread-msg-' else 'reactions-') ~ msg_id %}
+<div id="{{ rx_id }}" class="message-reactions" data-msg-id="{{ msg_id }}" data-dom-prefix="{{ dom_prefix | default('msg-') }}">
+  {% for r in reactions | default([]) %}
+  <button type="button"
+          class="reaction-chip"
+          data-emoji="{{ r.emoji }}"
+          data-handles="{{ r.handles | join(',') }}"
+          title="{{ r.handles | map('string') | join(', ') }}"
+          onclick="toggleReaction({{ msg_id }}, '{{ r.emoji }}', '{{ dom_prefix | default('msg-') }}')">
+    <span class="reaction-emoji">{{ r.emoji }}</span>
+    <span class="reaction-count">{{ r.count }}</span>
+  </button>
+  {% endfor %}
+  <span class="quick-reactions" aria-label="Quick reactions">
+    {% for qe in ['👀', '✅', '❌'] %}
+    <button type="button"
+            class="quick-reaction-btn"
+            title="React with {{ qe }}"
+            aria-label="React with {{ qe }}"
+            onclick="toggleReaction({{ msg_id }}, '{{ qe }}', '{{ dom_prefix | default('msg-') }}')">{{ qe }}</button>
+    {% endfor %}
+  </span>
+</div>

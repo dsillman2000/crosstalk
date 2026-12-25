@@ -501,6 +501,109 @@
     .badge-agent { background: var(--agent-soft); color: var(--agent); }
     .badge-wait { background: var(--wait-soft); color: var(--wait); }
     .badge-sse { background: var(--accent-soft); color: var(--accent); }
+    .badge-kind { background: var(--bg-elevated); color: var(--text-muted); border: 1px solid var(--border); }
+    .badge-kind-task { background: var(--wait-soft); color: var(--wait); border-color: transparent; }
+    .badge-kind-poll { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+    .badge-kind-diff { background: rgba(168, 85, 247, 0.16); color: #c084fc; border-color: transparent; }
+    .badge-kind-artifact { background: var(--agent-soft); color: var(--agent); border-color: transparent; }
+
+    .kind-card {
+      margin: 4px 0 6px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .kind-card-header {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .kind-status {
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .kind-status-done, .kind-status-completed { background: var(--agent-soft); color: var(--agent); }
+    .kind-status-blocked, .kind-status-failed { background: rgba(248, 113, 113, 0.16); color: var(--danger); }
+    .kind-poll-question { font-weight: 600; margin-bottom: 4px; }
+    .kind-poll-options { margin: 0; padding-left: 18px; }
+    .kind-diff-file {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-bottom: 4px;
+    }
+    .kind-card-diff pre { margin: 0; }
+    .kind-artifact-link {
+      margin-left: auto;
+      color: var(--accent);
+      font-weight: 600;
+      text-decoration: none;
+    }
+    .kind-artifact-link:hover { text-decoration: underline; }
+
+    .message-reactions {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-top: 5px;
+      min-height: 22px;
+    }
+    .reaction-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg-elevated);
+      color: var(--text);
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .reaction-chip:hover { border-color: var(--accent); }
+    .reaction-chip.is-reacted {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+    }
+    .reaction-count {
+      font-size: 11px;
+      font-family: var(--mono);
+      color: var(--text-muted);
+    }
+    .reaction-chip.is-reacted .reaction-count { color: var(--accent); font-weight: 700; }
+    .quick-reactions {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      opacity: 0;
+      transition: opacity 0.12s ease;
+    }
+    .message-card:hover .quick-reactions,
+    .message-card:focus-within .quick-reactions {
+      opacity: 1;
+    }
+    .quick-reaction-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      padding: 1px 4px;
+      font-size: 12px;
+      cursor: pointer;
+      line-height: 1.2;
+    }
+    .quick-reaction-btn:hover {
+      background: var(--bg-hover);
+      border-color: var(--border);
+    }
 
     /* Main chat pane */
     .main-pane {
@@ -1757,7 +1860,32 @@
           actions.hidden = card.dataset.author !== handle;
         }
       });
+      document.querySelectorAll(".reaction-chip[data-handles]").forEach((chip) => {
+        const handles = (chip.dataset.handles || "").split(",").filter(Boolean);
+        chip.classList.toggle("is-reacted", handles.includes(handle));
+      });
       syncNotificationUI();
+    }
+
+    async function toggleReaction(messageId, emoji, domPrefix = "msg-") {
+      const { handle } = getIdentity();
+      const body = new URLSearchParams({ handle, emoji });
+      try {
+        const resp = await fetch(
+          `/ui/messages/${messageId}/reactions/toggle?dom_prefix=${encodeURIComponent(domPrefix)}`,
+          { method: "POST", body }
+        );
+        if (!resp.ok) return;
+        const html = await resp.text();
+        const targetId = (domPrefix === "thread-msg-" ? "thread-reactions-" : "reactions-") + messageId;
+        const el = document.getElementById(targetId);
+        if (el) {
+          el.outerHTML = html;
+          syncIdentityDOM();
+        }
+      } catch (err) {
+        console.error("Failed to toggle reaction:", err);
+      }
     }
 
     function formatReceiptTime(iso) {

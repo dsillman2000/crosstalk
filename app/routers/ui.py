@@ -214,6 +214,32 @@ async def ui_delete_message(message_id: int, author_handle: str = Query(...)):
     return HTMLResponse(content="", status_code=200)
 
 
+@router.post("/ui/messages/{message_id}/reactions/toggle", response_class=HTMLResponse)
+async def ui_toggle_reaction(
+    message_id: int,
+    handle: str = Form(...),
+    emoji: str = Form(...),
+    dom_prefix: str = Query("msg-"),
+):
+    try:
+        result, ev = await run_db(db.toggle_reaction, message_id, handle, emoji, return_event=True)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    publish_logged_event(ev, channel=result["channel_name"])
+    return HTMLResponse(
+        content=render_template_str(
+            "partials/reactions.html",
+            {
+                "msg_id": message_id,
+                "reactions": result["reactions"],
+                "dom_prefix": normalize_dom_prefix(dom_prefix),
+            },
+        )
+    )
+
+
 @router.delete("/ui/participants/{handle}", response_class=HTMLResponse)
 async def ui_delete_participant(handle: str):
     try:
