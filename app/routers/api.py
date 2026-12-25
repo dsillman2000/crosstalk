@@ -5,9 +5,9 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
-from app import db, icons
+from app import db, export, icons
 from app.deps import (
     ChannelIn,
     ChannelUpdateIn,
@@ -88,7 +88,13 @@ async def api_rename_participant(body: ParticipantRenameIn):
 async def api_leave_participant(body: ParticipantLeaveIn):
     try:
         norm = db.normalize_handle(body.handle)
-        deleted, ev = await run_db(db.delete_participant, norm, return_event=True)
+        deleted, ev = await run_db(
+            db.delete_participant,
+            norm,
+            action="participant.leave",
+            actor_handle=norm,
+            return_event=True,
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     disconnected = hub.disconnect_handle(norm)
@@ -101,7 +107,12 @@ async def api_leave_participant(body: ParticipantLeaveIn):
 async def api_delete_participant(handle: str):
     try:
         norm = db.normalize_handle(handle)
-        deleted, ev = await run_db(db.delete_participant, norm, return_event=True)
+        deleted, ev = await run_db(
+            db.delete_participant,
+            norm,
+            action="participant.remove",
+            return_event=True,
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     disconnected = hub.disconnect_handle(norm)
@@ -285,6 +296,53 @@ async def api_unread_state(
         return await run_db(db.get_unread_state, handle, include_replies=include_replies)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/api/audit")
+async def api_audit_log(
+    after: int | None = Query(None, description="Pagination cursor (returns entries with id < after)"),
+    limit: int = Query(50, ge=1, le=200),
+    action: str | None = Query(None, description="Filter by action (e.g. message.edit, channel.create)"),
+    actor: str | None = Query(None, description="Filter by actor handle"),
+    channel: str | None = Query(None, description="Filter by channel name"),
+):
+    try:
+        return await run_db(
+            db.list_audit_log,
+            after=after,
+            limit=limit,
+            action=action,
+            actor=actor,
+            channel=channel,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/api/channels/{channel_name}/export")
+async def api_export_channel(
+    channel_name: str,
+    format: str = Query("jsonl", pattern="^(jsonl|markdown)$"),
+    include_threads: bool = Query(True),
+):
+    ch = await run_db(resolve_channel, channel_name)
+    if format == "jsonl":
+        stream = export.iter_channel_export_jsonl(ch, include_threads=include_threads)
+        media_type = "application/x-ndjson"
+        filename = f"{ch['name']}.jsonl"
+    else:
+        stream = export.iter_channel_export_markdown(ch, include_threads=include_threads)
+        media_type = "text/markdown; charset=utf-8"
+        filename = f"{ch['name']}.md"
+
+    return StreamingResponse(
+        stream,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.get("/api/inbox")

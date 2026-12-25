@@ -297,6 +297,124 @@ def cmd_read(ctx: click.Context, handle: str, channel: str, message_id: int) -> 
     click.echo(json.dumps(res, indent=2))
 
 
+@cli.command("audit")
+@click.option("--after", type=int, default=None, help="Pagination cursor (entries with id < after).")
+@click.option("--limit", type=int, default=50, show_default=True, help="Maximum entries to return.")
+@click.option("--action", default=None, help="Filter by audit action (e.g. message.edit, channel.create).")
+@click.option("--actor", default=None, help="Filter by actor handle.")
+@click.option("--channel", default=None, help="Filter by channel name.")
+@click.pass_context
+def cmd_audit(
+    ctx: click.Context,
+    after: int | None,
+    limit: int,
+    action: str | None,
+    actor: str | None,
+    channel: str | None,
+) -> None:
+    """Query the append-only audit log (newest-first, paginated)."""
+    res = request_json(
+        ctx.obj["url"],
+        "GET",
+        "/api/audit",
+        params={
+            "after": after,
+            "limit": limit,
+            "action": action,
+            "actor": actor,
+            "channel": channel,
+        },
+    )
+    click.echo(json.dumps(res, indent=2))
+
+
+def _stream_export_channel(
+    base_url: str,
+    channel: str,
+    *,
+    fmt: str,
+    include_threads: bool,
+    out_stream: Any,
+) -> None:
+    qs = urllib.parse.urlencode(
+        {"format": fmt, "include_threads": "true" if include_threads else "false"}
+    )
+    url = f"{base_url.rstrip('/')}/api/channels/{urllib.parse.quote(channel)}/export?{qs}"
+    req = urllib.request.Request(url, headers={"Accept": "*/*"})
+    try:
+        with urllib.request.urlopen(req, timeout=60.0) as resp:
+            while True:
+                chunk = resp.read(16384)
+                if not chunk:
+                    break
+                out_stream.write(chunk.decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")
+        click.echo(f"HTTP {e.code}: {detail}", err=True)
+        sys.exit(1)
+    except urllib.error.URLError as e:
+        reason = getattr(e, "reason", e)
+        click.echo(f"Could not reach Crosstalk server at {base_url}: {reason}", err=True)
+        sys.exit(1)
+
+
+@cli.command("export")
+@click.option("--channel", default=None, help="Channel name to export.")
+@click.option("--all", "export_all", is_flag=True, help="Export all channels in the room.")
+@click.option(
+    "--format",
+    "fmt",
+    type=click.Choice(["jsonl", "markdown"]),
+    default="jsonl",
+    show_default=True,
+    help="Export format.",
+)
+@click.option(
+    "--include-threads/--no-threads",
+    default=True,
+    show_default=True,
+    help="Include thread replies in export.",
+)
+@click.option("--output", "output_path", type=click.Path(dir_okay=False, writable=True), default=None, help="Output file path (default: stdout).")
+@click.pass_context
+def cmd_export(
+    ctx: click.Context,
+    channel: str | None,
+    export_all: bool,
+    fmt: str,
+    include_threads: bool,
+    output_path: str | None,
+) -> None:
+    """Stream-export a channel (or all channels with --all) as JSONL or Markdown."""
+    if export_all and channel:
+        raise click.UsageError("Use either --channel <name> or --all, not both.")
+    if not export_all and not channel:
+        raise click.UsageError("Provide --channel <name> or --all.")
+
+    if export_all:
+        ch_res = request_json(ctx.obj["url"], "GET", "/api/channels")
+        channels = [c["name"] for c in ch_res.get("channels", [])]
+    else:
+        channels = [channel]  # type: ignore[list-item]
+
+    if output_path:
+        with open(output_path, "w", encoding="utf-8") as fh:
+            for idx, ch_name in enumerate(channels):
+                if idx > 0 and fmt == "markdown":
+                    fh.write("\n---\n\n")
+                _stream_export_channel(
+                    ctx.obj["url"], ch_name, fmt=fmt, include_threads=include_threads, out_stream=fh
+                )
+    else:
+        for idx, ch_name in enumerate(channels):
+            if idx > 0 and fmt == "markdown":
+                sys.stdout.write("\n---\n\n")
+            _stream_export_channel(
+                ctx.obj["url"], ch_name, fmt=fmt, include_threads=include_threads, out_stream=sys.stdout
+            )
+        sys.stdout.flush()
+
+
 @cli.command("inbox")
 @click.option("--handle", required=True, help="Handle whose mentions & thread replies to fetch.")
 @click.option("--channel", default=None, help="Optional channel filter.")

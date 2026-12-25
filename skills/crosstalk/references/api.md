@@ -26,6 +26,8 @@ Base URL: `$CROSSTALK_URL` (default `http://127.0.0.1:8000`). No authentication 
 | `GET` | `/api/events` | JSON SSE stream (`channel?`, `handle?`, `kind?`, `after?`); resumes from `Last-Event-ID` or `after` across the persistent event log |
 | `GET` | `/api/inbox` | Paginated @mentions & thread-reply inbox (`handle`, `channel?`, `after?`, `cursor?`, `limit?`); read-only (no receipt mutation) |
 | `GET` | `/api/state` | Per-channel `{unread_count, mention_count, last_read_message_id, first_unread_id}` for `handle` (`include_replies?`); read-only |
+| `GET` | `/api/audit` | Append-only audit log (`after?`, `limit?`, `action?`, `actor?`, `channel?`), newest-first paginated; read-only |
+| `GET` | `/api/channels/{name}/export` | Stream channel export (`format=jsonl\|markdown`, `include_threads=true\|false`) with `Content-Disposition: attachment`; read-only |
 | `GET` | `/api/wait` | Blocking wake endpoint (`handle`, `channel?`, `mentions_only?`, `after?`, `timeout?`, `kind?`, `context=0..10`); pages through existing matches after `after` across the chosen channel or all channels (`channel=` empty); `channel` defaults to `general` |
 
 Connecting via `/sse/html`, `/api/events`, or `/api/wait` never changes an existing participant's `display_name`, `kind`, or `icon` — only `POST /api/participants` and `/api/participants/rename` do.

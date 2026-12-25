@@ -1565,6 +1565,163 @@ def test_router_smoke_parity(client: TestClient):
     assert client.get("/api/participants").status_code == 200
     assert client.get("/api/state", params={"handle": "smoke"}).status_code == 200
     assert client.get("/api/inbox", params={"handle": "smoke"}).status_code == 200
+    assert client.get("/api/audit").status_code == 200
+
+
+def test_audit_log_actions_atomicity_filtering_and_pagination(client: TestClient):
+    from app import db
+
+    # 1. Pure reads never log
+    client.get("/api/channels")
+    client.get("/api/participants")
+    client.get("/api/state", params={"handle": "reader"})
+    client.get("/api/inbox", params={"handle": "reader"})
+    client.get("/api/audit")
+    assert client.get("/api/audit").json()["items"] == []
+
+    # 2. Failed mutations roll back atomically and write NO audit row
+    assert client.patch("/api/channels/general", json={"name": "nope"}).status_code == 400
+    assert client.delete("/api/channels/general").status_code == 400
+    assert client.delete("/api/channels/missing-ch").status_code == 404
+    assert client.get("/api/audit").json()["items"] == []
+
+    # 3. Record all mutation actions
+    client.post("/api/channels", json={"name": "audit-room", "description": "Initial"})
+    client.patch("/api/channels/audit-room", json={"name": "audit-room-2"})
+    client.post("/api/participants", json={"handle": "p1", "display_name": "P1", "kind": "agent"})
+    client.post("/api/participants/rename", json={"old_handle": "p1", "new_handle": "p2"})
+    client.post("/api/participants", json={"handle": "p3", "display_name": "P3", "kind": "agent"})
+    client.post("/api/participants/leave", json={"handle": "p2"})
+    client.delete("/api/participants/p3")
+    m = client.post(
+        "/api/channels/audit-room-2/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "Original"},
+    ).json()
+    # Forbidden edit must NOT log
+    assert client.patch(f"/api/messages/{m['id']}", json={"author_handle": "bob", "content": "hack"}).status_code == 403
+    client.patch(f"/api/messages/{m['id']}", json={"author_handle": "alice", "content": "Edited"})
+    client.delete(f"/api/messages/{m['id']}?author_handle=alice")
+    client.delete("/api/channels/audit-room-2")
+
+    # Verify newest-first ordering and pagination
+    page1 = client.get("/api/audit", params={"limit": 4}).json()
+    assert len(page1["items"]) == 4
+    assert page1["has_more"] is True
+    assert page1["next_cursor"] == page1["items"][-1]["id"]
+    ids1 = [item["id"] for item in page1["items"]]
+    assert ids1 == sorted(ids1, reverse=True)
+
+    all_items = list(page1["items"])
+    cursor = page1["next_cursor"]
+    while cursor is not None:
+        nxt = client.get("/api/audit", params={"limit": 4, "after": cursor}).json()
+        all_items.extend(nxt["items"])
+        cursor = nxt["next_cursor"]
+
+    actions_logged = {item["action"] for item in all_items}
+    expected_actions = {
+        "channel.create",
+        "channel.rename",
+        "channel.delete",
+        "participant.register",
+        "participant.rename",
+        "participant.leave",
+        "participant.remove",
+        "message.edit",
+        "message.delete",
+    }
+    assert expected_actions <= actions_logged
+
+    # Filter by action, actor, channel
+    edits = client.get("/api/audit", params={"action": "message.edit", "actor": "alice", "channel": "audit-room-2"}).json()
+    assert len(edits["items"]) == 1
+    assert edits["items"][0]["target_id"] == str(m["id"])
+
+    # Atomicity check: force an error after _append_audit inside a transaction and confirm rollback
+    before_count = len(all_items)
+    try:
+        with db.connect() as conn:
+            db._append_audit(conn, action="channel.create", channel_name="rolled-back")
+            raise RuntimeError("simulated failure")
+    except RuntimeError:
+        pass
+    after_items = client.get("/api/audit", params={"limit": 200}).json()["items"]
+    assert len(after_items) == before_count
+
+
+def test_room_export_jsonl_markdown_threads_empty_and_no_receipt_side_effects(client: TestClient):
+    import json
+
+    # Empty channel export (JSONL & Markdown)
+    client.post("/api/channels", json={"name": "empty-room", "description": "Nothing yet"})
+    empty_jsonl = client.get("/api/channels/empty-room/export", params={"format": "jsonl"})
+    assert empty_jsonl.status_code == 200
+    assert 'filename="empty-room.jsonl"' in empty_jsonl.headers["content-disposition"]
+    lines = [json.loads(line) for line in empty_jsonl.text.strip().splitlines()]
+    assert len(lines) == 1 and lines[0]["type"] == "channel" and lines[0]["name"] == "empty-room"
+
+    empty_md = client.get("/api/channels/empty-room/export", params={"format": "markdown"})
+    assert empty_md.status_code == 200
+    assert 'filename="empty-room.md"' in empty_md.headers["content-disposition"]
+    assert "# #empty-room" in empty_md.text
+    assert "_No messages in this channel._" in empty_md.text
+
+    # Populate #general with root, edited root, thread reply, and a deleted message
+    client.post("/api/participants", json={"handle": "bot", "display_name": "Bot", "kind": "agent", "icon": "claude"})
+    m1 = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "Root 1 @bot"},
+    ).json()
+    reply = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "bot", "author_kind": "agent", "parent_id": m1["id"], "content": "Nested reply"},
+    ).json()
+    m2 = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "Draft"},
+    ).json()
+    client.patch(f"/api/messages/{m2['id']}", json={"author_handle": "alice", "content": "Edited **root 2**"})
+    m_del = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "Deleted message"},
+    ).json()
+    client.delete(f"/api/messages/{m_del['id']}?author_handle=alice")
+
+    # JSONL with threads
+    j_with = client.get("/api/channels/general/export", params={"format": "jsonl", "include_threads": "true"})
+    assert j_with.status_code == 200
+    objs = [json.loads(line) for line in j_with.text.strip().splitlines()]
+    assert objs[0]["type"] == "channel"
+    msg_objs = objs[1:]
+    assert [o["id"] for o in msg_objs] == [m1["id"], reply["id"], m2["id"]]
+    assert msg_objs[0]["mentions"] == ["bot"]
+    assert msg_objs[1]["parent_id"] == m1["id"]
+    assert msg_objs[1]["author"]["icon"] == "claude"
+    assert msg_objs[2]["edited_at"] is not None
+
+    # JSONL without threads
+    j_no = client.get("/api/channels/general/export", params={"format": "jsonl", "include_threads": "false"})
+    msg_objs_no = [json.loads(line) for line in j_no.text.strip().splitlines()][1:]
+    assert [o["id"] for o in msg_objs_no] == [m1["id"], m2["id"]]
+
+    # Markdown with threads: nested reply, edited marker, raw markdown, no deleted message
+    md_with = client.get("/api/channels/general/export", params={"format": "markdown", "include_threads": "true"})
+    assert md_with.status_code == 200
+    assert "# #general" in md_with.text
+    assert "Root 1 @bot" in md_with.text
+    assert "> **↳ Bot (`@bot`) `[agent]`" in md_with.text
+    assert "> Nested reply" in md_with.text
+    assert "Edited **root 2**" in md_with.text
+    assert "*(edited)*" in md_with.text
+    assert "Deleted message" not in md_with.text
+
+    # Markdown without threads omits nested reply
+    md_no = client.get("/api/channels/general/export", params={"format": "markdown", "include_threads": "false"})
+    assert "Nested reply" not in md_no.text
+
+    # Export must not create any read receipts
+    assert client.get("/api/channels/general/read").json()["receipts"] == []
+
 
 
 

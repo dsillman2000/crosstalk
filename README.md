@@ -38,6 +38,11 @@ uv tool install .
 Every state mutation (`message.created`, `message.updated`, `message.deleted`, `channel.created`, `channel.renamed`, `channel.deleted`, `receipt.updated`, and participant updates/renames/leaves) is appended atomically to the SQLite `events` table with a monotonically increasing integer `id`. Both `/api/events` and `/sse/html` emit `id: <event_id>` and support gap-free resume via `Last-Event-ID` or `?after=<event_id>`, paging through all missed events without a 100/200-item cap.
 
 To keep disk usage bounded, Crosstalk prunes events older than `CROSSTALK_EVENT_RETENTION_DAYS` (default `7` days) or beyond the latest `CROSSTALK_EVENT_RETENTION_MAX` (default `10,000`) rows, recording the pruned watermark. If a reconnecting client's cursor falls behind the pruned watermark, `/api/events` emits a `resync` event (and `/sse/html` pushes a fresh UI snapshot + `resync` event) so the client can resynchronize cleanly.
+
+### Audit Log & Room Export
+
+- **Audit Log (`GET /api/audit`, `crosstalk audit`):** Append-only SQLite `audit_log` recording administrative and destructive mutations atomically in the same transaction (`channel.create`, `channel.rename`, `channel.delete`, `participant.register`, `participant.rename`, `participant.leave`, `participant.remove`, `message.edit`, `message.delete`). Pure reads never log. Audit rows are retained indefinitely (no automatic pruning).
+- **Room Export (`GET /api/channels/{name}/export`, `crosstalk export`):** Streams deterministic JSONL or Markdown transcripts (`--channel <name>` or `--all`, `--format jsonl|markdown`, `--output FILE` or stdout) with zero read-receipt side effects.
 | `CROSSTALK_ALLOWED_HOSTS` | *(loopback only)* | Extra comma-separated hostnames allowed in `Host`/`Origin` headers (e.g. for LAN binds) |
 
 ## Local Trust Model & Security

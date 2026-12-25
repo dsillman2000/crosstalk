@@ -22,6 +22,8 @@ EXPECTED_COMMANDS = [
     "messages",
     "read",
     "inbox",
+    "audit",
+    "export",
     "wait",
     "listen",
 ]
@@ -229,3 +231,45 @@ def test_inbox_command_json_and_table():
         assert "#general" in res_tbl.stdout
         assert "@alice" in res_tbl.stdout
         assert "--cursor 7" in res_tbl.stdout
+
+
+def test_audit_and_export_cli_commands(tmp_path):
+    runner = CliRunner()
+    with patch("app.cli.request_json", return_value={"items": [], "has_more": False, "next_cursor": None}) as mock_req:
+        res = runner.invoke(cli, ["audit", "--action", "message.edit", "--actor", "alice", "--channel", "general", "--limit", "10"])
+        assert res.exit_code == 0
+        mock_req.assert_called_once_with(
+            "http://127.0.0.1:8000",
+            "GET",
+            "/api/audit",
+            params={"after": None, "limit": 10, "action": "message.edit", "actor": "alice", "channel": "general"},
+        )
+
+    # Validation: must pass --channel or --all, not neither or both
+    assert runner.invoke(cli, ["export"]).exit_code != 0
+    assert runner.invoke(cli, ["export", "--channel", "general", "--all"]).exit_code != 0
+
+    def fake_stream(base_url, channel, *, fmt, include_threads, out_stream):
+        if fmt == "jsonl":
+            out_stream.write(json.dumps({"type": "channel", "name": channel}) + "\n")
+        else:
+            out_stream.write(f"# #{channel}\n\n")
+
+    # Export single channel to stdout
+    with patch("app.cli._stream_export_channel", side_effect=fake_stream):
+        res_stdout = runner.invoke(cli, ["export", "--channel", "general", "--format", "jsonl"])
+        assert res_stdout.exit_code == 0
+        assert json.loads(res_stdout.stdout.strip()) == {"type": "channel", "name": "general"}
+
+    # Export --all to --output FILE in markdown
+    out_file = tmp_path / "room.md"
+    with (
+        patch("app.cli.request_json", return_value={"channels": [{"name": "general"}, {"name": "ops"}]}),
+        patch("app.cli._stream_export_channel", side_effect=fake_stream),
+    ):
+        res_all = runner.invoke(cli, ["export", "--all", "--format", "markdown", "--output", str(out_file)])
+        assert res_all.exit_code == 0
+        text = out_file.read_text(encoding="utf-8")
+        assert "# #general" in text
+        assert "\n---\n\n" in text
+        assert "# #ops" in text

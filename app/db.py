@@ -154,6 +154,23 @@ def init_db() -> None:
 
             CREATE INDEX IF NOT EXISTS idx_mentions_handle_message
                 ON mentions(handle, message_id);
+
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL,
+                actor_handle TEXT,
+                action TEXT NOT NULL,
+                channel_name TEXT,
+                target_id TEXT,
+                metadata TEXT NOT NULL DEFAULT '{}'
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_audit_log_action_id
+                ON audit_log(action, id);
+            CREATE INDEX IF NOT EXISTS idx_audit_log_actor_id
+                ON audit_log(actor_handle, id);
+            CREATE INDEX IF NOT EXISTS idx_audit_log_channel_id
+                ON audit_log(channel_name, id);
             """
         )
 
@@ -318,6 +335,93 @@ def prune_events(*, max_rows: int | None = None, max_age_days: float | None = No
         return _prune_events_in_tx(conn, max_rows=max_rows, max_age_days=max_age_days)
 
 
+def _append_audit(
+    conn: sqlite3.Connection,
+    *,
+    action: str,
+    actor_handle: str | None = None,
+    channel_name: str | None = None,
+    target_id: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    created_at: str | None = None,
+) -> dict[str, Any]:
+    """Append an immutable audit entry inside the active mutation transaction."""
+    ts = created_at or utcnow()
+    meta_dict = metadata or {}
+    cur = conn.execute(
+        """
+        INSERT INTO audit_log (created_at, actor_handle, action, channel_name, target_id, metadata)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (ts, actor_handle, action, channel_name, target_id, json.dumps(meta_dict)),
+    )
+    return {
+        "id": int(cur.lastrowid),
+        "created_at": ts,
+        "actor_handle": actor_handle,
+        "action": action,
+        "channel_name": channel_name,
+        "target_id": target_id,
+        "metadata": meta_dict,
+    }
+
+
+def list_audit_log(
+    *,
+    after: int | None = None,
+    limit: int = 50,
+    action: str | None = None,
+    actor: str | None = None,
+    channel: str | None = None,
+) -> dict[str, Any]:
+    """Read-only newest-first paginated query over audit_log."""
+    limit = max(1, min(limit, 200))
+    clauses: list[str] = []
+    params: list[Any] = []
+    if after is not None:
+        clauses.append("id < ?")
+        params.append(after)
+    if action:
+        clauses.append("action = ?")
+        params.append(action.strip())
+    if actor:
+        clauses.append("actor_handle = ?")
+        params.append(normalize_handle(actor))
+    if channel:
+        clauses.append("channel_name = ?")
+        params.append(normalize_channel(channel))
+
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    sql = f"""
+        SELECT id, created_at, actor_handle, action, channel_name, target_id, metadata
+        FROM audit_log
+        {where_sql}
+        ORDER BY id DESC
+        LIMIT ?
+    """
+    with connect() as conn:
+        rows = conn.execute(sql, (*params, limit + 1)).fetchall()
+    has_more = len(rows) > limit
+    items = [
+        {
+            "id": int(r["id"]),
+            "created_at": r["created_at"],
+            "actor_handle": r["actor_handle"],
+            "action": r["action"],
+            "channel_name": r["channel_name"],
+            "target_id": r["target_id"],
+            "metadata": json.loads(r["metadata"]),
+        }
+        for r in rows[:limit]
+    ]
+    next_cursor = items[-1]["id"] if has_more and items else None
+    return {
+        "items": items,
+        "has_more": has_more,
+        "next_cursor": next_cursor,
+    }
+
+
 def _append_event(
     conn: sqlite3.Connection,
     *,
@@ -458,9 +562,11 @@ def create_channel(
     name: str,
     description: str = "",
     *,
+    actor_handle: str | None = None,
     return_event: bool = False,
 ) -> Any:
     norm = normalize_channel(name)
+    norm_actor = normalize_handle(actor_handle) if actor_handle else None
     now = utcnow()
     with connect() as conn:
         existing = conn.execute(
@@ -479,6 +585,15 @@ def create_channel(
             (cur.lastrowid,),
         ).fetchone()
         ch = dict(row)
+        _append_audit(
+            conn,
+            action="channel.create",
+            actor_handle=norm_actor,
+            channel_name=ch["name"],
+            target_id=str(ch["id"]),
+            metadata={"description": ch["description"]},
+            created_at=now,
+        )
         ev = _append_event(conn, kind="channel.created", payload=ch, channel_id=ch["id"], created_at=now)
         return (ch, True, ev) if return_event else (ch, True)
 
@@ -488,10 +603,12 @@ def rename_channel(
     new_name: str | None = None,
     description: str | None = None,
     *,
+    actor_handle: str | None = None,
     return_event: bool = False,
 ) -> Any:
     norm_old = normalize_channel(old_name)
     norm_new = normalize_channel(new_name) if new_name is not None else norm_old
+    norm_actor = normalize_handle(actor_handle) if actor_handle else None
     if norm_old == "general" and norm_new != "general":
         raise ValueError("Cannot rename #general")
 
@@ -521,6 +638,14 @@ def rename_channel(
             (existing["id"],),
         ).fetchone()
         updated = dict(row)
+        _append_audit(
+            conn,
+            action="channel.rename",
+            actor_handle=norm_actor,
+            channel_name=updated["name"],
+            target_id=str(updated["id"]),
+            metadata={"old_name": norm_old, "new_name": updated["name"], "description": updated["description"]},
+        )
         ev = _append_event(
             conn,
             kind="channel.renamed",
@@ -530,8 +655,14 @@ def rename_channel(
         return (updated, ev) if return_event else updated
 
 
-def delete_channel(name: str, *, return_event: bool = False) -> Any:
+def delete_channel(
+    name: str,
+    *,
+    actor_handle: str | None = None,
+    return_event: bool = False,
+) -> Any:
     norm = normalize_channel(name)
+    norm_actor = normalize_handle(actor_handle) if actor_handle else None
     if norm == "general":
         raise ValueError("Cannot delete #general")
 
@@ -544,6 +675,14 @@ def delete_channel(name: str, *, return_event: bool = False) -> Any:
             raise KeyError(f"Channel #{norm} not found")
         deleted = dict(existing)
         conn.execute("DELETE FROM channels WHERE id = ?", (existing["id"],))
+        _append_audit(
+            conn,
+            action="channel.delete",
+            actor_handle=norm_actor,
+            channel_name=deleted["name"],
+            target_id=str(deleted["id"]),
+            metadata={"name": deleted["name"]},
+        )
         ev = _append_event(
             conn,
             kind="channel.deleted",
@@ -611,6 +750,14 @@ def upsert_participant(
             (norm,),
         ).fetchone()
         p = dict(row)
+        _append_audit(
+            conn,
+            action="participant.register",
+            actor_handle=p["handle"],
+            target_id=p["handle"],
+            metadata={"display_name": p["display_name"], "kind": p["kind"], "icon": p["icon"]},
+            created_at=now,
+        )
         ev = _append_event(conn, kind="participant.updated", payload=p, created_at=now)
         return (p, ev) if return_event else p
 
@@ -746,6 +893,19 @@ def rename_participant(
             (norm_new,),
         ).fetchone()
         p = dict(row)
+        _append_audit(
+            conn,
+            action="participant.rename",
+            actor_handle=p["handle"],
+            target_id=p["handle"],
+            metadata={
+                "old_handle": norm_old,
+                "new_handle": p["handle"],
+                "display_name": p["display_name"],
+                "kind": p["kind"],
+            },
+            created_at=now,
+        )
         ev = _append_event(
             conn,
             kind="participant.renamed",
@@ -755,9 +915,16 @@ def rename_participant(
         return (p, ev) if return_event else p
 
 
-def delete_participant(handle: str, *, return_event: bool = False) -> Any:
+def delete_participant(
+    handle: str,
+    *,
+    action: str = "participant.remove",
+    actor_handle: str | None = None,
+    return_event: bool = False,
+) -> Any:
     """Mark a participant as departed (keeps message author metadata/icon intact)."""
     norm = normalize_handle(handle)
+    norm_actor = normalize_handle(actor_handle) if actor_handle else None
     now = utcnow()
     with connect() as conn:
         conn.execute("DELETE FROM read_receipts WHERE participant_handle = ?", (norm,))
@@ -766,6 +933,15 @@ def delete_participant(handle: str, *, return_event: bool = False) -> Any:
             (now, norm),
         )
         deleted = cur.rowcount > 0
+        if deleted:
+            _append_audit(
+                conn,
+                action=action,
+                actor_handle=norm_actor,
+                target_id=norm,
+                metadata={"handle": norm},
+                created_at=now,
+            )
         ev = (
             _append_event(conn, kind="participant.left", payload={"handle": norm}, created_at=now)
             if deleted
@@ -1173,6 +1349,15 @@ def update_message(
         row = conn.execute(_message_select_sql("WHERE m.id = ?"), (message_id,)).fetchone()
         msg = dict(row)
         enriched = _enrich_message_payload(msg)
+        _append_audit(
+            conn,
+            action="message.edit",
+            actor_handle=norm_handle,
+            channel_name=msg["channel_name"],
+            target_id=str(msg["id"]),
+            metadata={"message_id": msg["id"], "parent_id": msg["parent_id"]},
+            created_at=now,
+        )
         ev = _append_event(
             conn,
             kind="message.updated",
@@ -1206,6 +1391,19 @@ def delete_message(
             for r in conn.execute(_message_select_sql("WHERE m.parent_id = ?", "ORDER BY m.id ASC"), (message_id,)).fetchall()
         ]
         conn.execute("DELETE FROM messages WHERE id = ?", (message_id,))
+        _append_audit(
+            conn,
+            action="message.delete",
+            actor_handle=norm_handle,
+            channel_name=deleted["channel_name"],
+            target_id=str(deleted["id"]),
+            metadata={
+                "message_id": deleted["id"],
+                "parent_id": deleted["parent_id"],
+                "deleted_replies_count": len(descendants),
+            },
+            created_at=now,
+        )
         events = [
             _append_event(
                 conn,
