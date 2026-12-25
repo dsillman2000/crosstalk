@@ -1,0 +1,42 @@
+skills/crosstalk/references/api.md
+  s_65a1b06c8cd61b::t_c597796752e0ce 12-13,18-20,23,25-36
+AGENTS.md
+  s_65a1b06c8cd61b::t_b5ac2aded66128 43-44
+tests/test_api.py
+  s_65a1b06c8cd61b::t_d660183028f7f0 18
+  s_65a1b06c8cd61b::t_ca6e7cce45be7a 370,373,410-714,752-814
+  s_65a1b06c8cd61b::t_5cb6e67b9d3b62 715-751
+  s_65a1b06c8cd61b::t_b2dff5614f359c 815-816
+README.md
+  s_65a1b06c8cd61b::t_2774868dd64123 33-44,79,81-83,86-87,94
+app/db.py
+  s_65a1b06c8cd61b::t_d74c8d9b26aee6 625-646,699-700,702-703,749-754,756
+  s_65a1b06c8cd61b::t_82c4ff09bdccbf 312-353,358,363,370,374,377-389,401,409
+app/hub.py
+  s_65a1b06c8cd61b::t_fa7f6d230f64af 12-16,68-72,77-92,135-139,145-173
+  s_65a1b06c8cd61b::t_c6dcf693c2c328 178-204,218-221,223-231,233,236-243,255-256,258-268
+skills/crosstalk/SKILL.md
+  s_65a1b06c8cd61b::t_44f9c9d36d179e 73,78-79,81
+app/main.py
+  s_65a1b06c8cd61b::t_1c81e125b367a7 778,797,804,806,809,825,893,895-896
+  s_65a1b06c8cd61b::t_d3da8911c9235e 195-210,227,313-316,318,373-377,384,389-393,400-404,413,429-433
+  s_65a1b06c8cd61b::t_2676b5864894c6 449,451-452,512-515,519,543-544,547-553,555-571,602,604-612,617-619
+  s_65a1b06c8cd61b::t_48646662b86c7c 908-911,914-917,919,925,927-952,964-968,970-977
+  s_65a1b06c8cd61b::t_e6763a31822d41 36-105,1030-1031
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "dd23933ea9ae74aa7e8932f13257aff1d3aee6e4",
+  "prompts": {},
+  "sessions": {
+    "s_65a1b06c8cd61b": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d55765915ffeU2zF9qgMAFmv3s",
+        "model": "deepseek-v4.1-flash"
+      },
+      "human_author": "dsillman2000 <dsillman2000@yahoo.com>"
+    }
+  }
+}
