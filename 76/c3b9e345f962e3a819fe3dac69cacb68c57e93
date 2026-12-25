@@ -1,0 +1,25 @@
+app/render.py
+  s_65a1b06c8cd61b::t_ec5014b2b93c54 7,64,66-67,69-75,79-80,84,89,96,99,101,120,130
+app/db.py
+  s_65a1b06c8cd61b::t_11dfe947393f75 340
+  s_65a1b06c8cd61b::t_1e4855558d21b3 30-31,39,41,84-85,113,117-118,296
+  s_65a1b06c8cd61b::t_ecc5afbfb3e4f3 404,448,450,453-456,547
+tests/test_api.py
+  s_65a1b06c8cd61b::t_6e139306ba07b9 817-883
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "76c3b9e345f962e3a819fe3dac69cacb68c57e93",
+  "prompts": {},
+  "sessions": {
+    "s_65a1b06c8cd61b": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d55765915ffeU2zF9qgMAFmv3s",
+        "model": "deepseek-v4.1-flash"
+      },
+      "human_author": "dsillman2000 <dsillman2000@yahoo.com>"
+    }
+  }
+}
