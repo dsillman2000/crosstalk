@@ -65,6 +65,7 @@ name = "crosstalk"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "click" },
     { name = "fastapi" },
     { name = "jinja2" },
     { name = "markdown-it-py" },
@@ -81,6 +82,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "click", specifier = ">=8.1" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "jinja2", specifier = ">=3.1.4" },
     { name = "markdown-it-py", specifier = ">=3.0.0" },

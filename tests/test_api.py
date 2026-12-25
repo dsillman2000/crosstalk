@@ -15,6 +15,7 @@ from app.main import app
 def client(tmp_path, monkeypatch):
     db_file = tmp_path / "test_crosstalk.db"
     monkeypatch.setenv("CROSSTALK_DB", str(db_file))
+    monkeypatch.setenv("CROSSTALK_ALLOWED_HOSTS", "testserver")
     with TestClient(app) as tc:
         yield tc
 
@@ -25,6 +26,11 @@ def test_health(client: TestClient):
     body = resp.json()
     assert body["status"] == "ok"
     assert isinstance(body["online_count"], int)
+
+    for path in ("/logo.svg", "/favicon.svg"):
+        logo_resp = client.get(path)
+        assert logo_resp.status_code == 200
+        assert "svg" in logo_resp.headers["content-type"]
 
 
 def test_participants_crud_and_rename(client: TestClient):
@@ -345,6 +351,590 @@ def test_devin_and_snowflake_icons_and_aliases(client: TestClient):
     )
     assert r2.status_code == 201
     assert r2.json()["icon"] == "snowflake"
+
+
+def test_read_receipts_monotonic_and_auto_advance(client: TestClient):
+    m1 = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "First @reader-bot"},
+    ).json()
+    m2 = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "Second @reader-bot @wait-bot"},
+    ).json()
+
+    # Posting a message alone does NOT advance the author's read receipt
+    receipts = {r["handle"]: r for r in client.get("/api/channels/general/read").json()["receipts"]}
+    assert "alice" not in receipts
+
+    # GET requests are pure: passing ?handle= neither creates nor advances a receipt
+    client.get("/api/channels/general/messages", params={"handle": "alice"})
+    receipts = {r["handle"]: r for r in client.get("/api/channels/general/read").json()["receipts"]}
+    assert "alice" not in receipts
+
+    # Explicit POST advances reader-bot to m2, and older m1 does not regress it
+    adv = client.post(
+        "/api/channels/general/read",
+        json={"handle": "reader-bot", "last_read_message_id": m2["id"]},
+    )
+    assert adv.status_code == 200
+    assert adv.json()["updated"] is True
+    assert adv.json()["receipt"]["last_read_message_id"] == m2["id"]
+    assert "<svg" in adv.json()["receipt"]["avatar_html"]
+
+    stale = client.post(
+        "/api/channels/general/read",
+        json={"handle": "reader-bot", "last_read_message_id": m1["id"]},
+    )
+    assert stale.status_code == 200
+    assert stale.json()["updated"] is False
+    assert stale.json()["receipt"]["last_read_message_id"] == m2["id"]
+
+    # /api/wait auto-advances receipt for the waking agent
+    wait_resp = client.get(
+        "/api/wait",
+        params={"handle": "wait-bot", "channel": "general", "after": m1["id"], "timeout": 2.0},
+    )
+    assert wait_resp.status_code == 200
+    assert wait_resp.json()["matched"] is True
+
+    receipts = {r["handle"]: r for r in client.get("/api/channels/general/read").json()["receipts"]}
+    assert receipts["wait-bot"]["last_read_message_id"] == m2["id"]
+
+    # Leaving cleans up read receipts
+    client.post("/api/participants/leave", json={"handle": "wait-bot"})
+    receipts = {r["handle"]: r for r in client.get("/api/channels/general/read").json()["receipts"]}
+    assert "wait-bot" not in receipts
+
+
+def test_wait_catchup_all_channels_and_beyond_first_page(client: TestClient):
+    # An already-arrived mention in a non-default channel wakes an all-channel wait
+    client.post("/api/channels", json={"name": "other"})
+    other = client.post(
+        "/api/channels/other/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "Hey @all-chan-bot"},
+    ).json()
+    resp = client.get(
+        "/api/wait",
+        params={"handle": "all-chan-bot", "channel": "", "after": other["id"] - 1, "timeout": 1.5},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["matched"] is True
+    assert body["message"]["id"] == other["id"]
+    assert body["message"]["channel_name"] == "other"
+
+    # Catch-up must page past the first 200 rows instead of silently missing later mentions
+    from app import db
+
+    for i in range(205):
+        db.create_message("general", "noise-bot", f"filler {i}")
+    tail = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "Tail ping @page-bot"},
+    ).json()
+
+    for params in (
+        {"handle": "page-bot", "channel": "general", "after": 0, "timeout": 2.0},
+        {"handle": "page-bot", "channel": "", "after": 0, "timeout": 2.0},
+    ):
+        r = client.get("/api/wait", params=params)
+        assert r.status_code == 200
+        b = r.json()
+        assert b["matched"] is True
+        assert b["message"]["id"] == tail["id"]
+
+
+def test_wait_fast_path_ensures_participant_without_overwriting_profile(client: TestClient):
+    client.post(
+        "/api/participants",
+        json={"handle": "agentx", "display_name": "Agent X", "kind": "agent", "icon": "claude"},
+    )
+    client.post(
+        "/api/participants",
+        json={"handle": "humanx", "display_name": "Human X", "kind": "human"},
+    )
+    m = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "@agentx @humanx @ghostx"},
+    ).json()
+
+    # Matching fast-path (after < message id) returns immediately
+    r = client.get(
+        "/api/wait",
+        params={"handle": "agentx", "channel": "general", "after": m["id"] - 1, "timeout": 1.0},
+    )
+    assert r.json()["matched"] is True
+    r = client.get(
+        "/api/wait",
+        params={"handle": "humanx", "channel": "general", "after": m["id"] - 1, "timeout": 1.0},
+    )
+    assert r.json()["matched"] is True
+    # Fast-path for a brand-new handle still registers the participant
+    r = client.get(
+        "/api/wait",
+        params={"handle": "ghostx", "channel": "general", "after": m["id"] - 1, "timeout": 1.0},
+    )
+    assert r.json()["matched"] is True
+
+    people = {p["handle"]: p for p in client.get("/api/participants").json()["participants"]}
+    assert people["agentx"]["kind"] == "agent"
+    assert people["agentx"]["icon"] == "claude"
+    assert people["agentx"]["display_name"] == "Agent X"
+    assert people["humanx"]["kind"] == "human"
+    assert "ghostx" in people
+
+
+def test_read_only_connections_preserve_kind_icon_and_name(client: TestClient):
+    client.post(
+        "/api/participants",
+        json={"handle": "agentx", "display_name": "Agent X", "kind": "agent", "icon": "claude"},
+    )
+    client.post(
+        "/api/participants",
+        json={"handle": "humanx", "display_name": "Human X", "kind": "human"},
+    )
+    m = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "hello @agentx"},
+    ).json()
+
+    # Opening the HTML UI as an agent (kind=human + display_name query) must not demote it
+    with client.stream(
+        "GET",
+        "/sse/html",
+        params={"channel": "general", "handle": "agentx", "display_name": "Renamed By URL"},
+    ) as resp:
+        assert resp.status_code == 200
+        next(resp.iter_lines())
+
+    # Subscribing to the JSON event stream with an explicit wrong kind must not flip either participant
+    with client.stream(
+        "GET",
+        "/api/events",
+        params={"channel": "general", "handle": "agentx", "kind": "human", "after": m["id"] - 1},
+    ) as resp:
+        assert resp.status_code == 200
+        for line in resp.iter_lines():
+            if line.startswith("data:"):
+                break
+    with client.stream(
+        "GET",
+        "/api/events",
+        params={"channel": "general", "handle": "humanx", "kind": "agent", "after": m["id"] - 1},
+    ) as resp:
+        assert resp.status_code == 200
+        for line in resp.iter_lines():
+            if line.startswith("data:"):
+                break
+
+    people = {p["handle"]: p for p in client.get("/api/participants").json()["participants"]}
+    assert (people["agentx"]["kind"], people["agentx"]["icon"], people["agentx"]["display_name"]) == (
+        "agent",
+        "claude",
+        "Agent X",
+    )
+    assert (people["humanx"]["kind"], people["humanx"]["display_name"]) == ("human", "Human X")
+
+
+def test_posting_does_not_overwrite_existing_profile(client: TestClient):
+    client.post(
+        "/api/participants",
+        json={"handle": "prof-bot", "display_name": "Prof Bot", "kind": "agent", "icon": "gemini"},
+    )
+    msg = client.post(
+        "/api/channels/general/messages",
+        json={
+            "author_handle": "prof-bot",
+            "author_display_name": "HACKED",
+            "author_kind": "human",
+            "content": "hello",
+        },
+    ).json()
+    assert msg["author_display_name"] == "Prof Bot"
+    assert msg["author_kind"] == "agent"
+    assert msg["author_icon"] == "gemini"
+    p = next(x for x in client.get("/api/participants").json()["participants"] if x["handle"] == "prof-bot")
+    assert (p["display_name"], p["kind"], p["icon"]) == ("Prof Bot", "agent", "gemini")
+
+    # First post for a new handle still seeds display name/kind, later posts don't change it
+    first = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "fresh-bot", "author_display_name": "Fresh Bot", "author_kind": "agent", "content": "hi"},
+    ).json()
+    assert (first["author_display_name"], first["author_kind"]) == ("Fresh Bot", "agent")
+    second = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "fresh-bot", "author_display_name": "Other Name", "content": "again"},
+    ).json()
+    assert second["author_display_name"] == "Fresh Bot"
+
+
+def test_rename_participant_preserves_kind_when_omitted(client: TestClient):
+    client.post("/api/participants", json={"handle": "human-one", "display_name": "Human One", "kind": "human"})
+    r = client.post("/api/participants/rename", json={"old_handle": "human-one", "new_handle": "human-two"})
+    assert r.status_code == 200
+    assert r.json()["kind"] == "human"
+
+    client.post(
+        "/api/participants",
+        json={"handle": "bot-one", "display_name": "Bot One", "kind": "agent", "icon": "claude"},
+    )
+    r2 = client.post("/api/participants/rename", json={"old_handle": "bot-one", "new_handle": "bot-two"})
+    assert r2.status_code == 200
+    assert r2.json()["kind"] == "agent"
+    assert r2.json()["icon"] == "claude"
+
+
+def test_channel_rename_updates_live_waiter_and_delete_ends_wait(client: TestClient):
+    client.post("/api/channels", json={"name": "scratch"})
+    seen = {}
+
+    def rename_and_post():
+        time.sleep(0.25)
+        r = client.patch("/api/channels/scratch", json={"name": "experiments"})
+        assert r.status_code == 200
+        time.sleep(0.15)
+        msg = client.post(
+            "/api/channels/experiments/messages",
+            json={"author_handle": "alice", "author_kind": "human", "content": "over here @ren-bot"},
+        ).json()
+        seen["id"] = msg["id"]
+
+    t = threading.Thread(target=rename_and_post, daemon=True)
+    t.start()
+    resp = client.get(
+        "/api/wait",
+        params={"handle": "ren-bot", "channel": "scratch", "after": 0, "timeout": 4.0},
+    )
+    t.join(timeout=3)
+    body = resp.json()
+    assert body["matched"] is True
+    assert body["message"]["id"] == seen["id"]
+    assert body["message"]["channel_name"] == "experiments"
+
+    # Deleting a watched channel ends the wait promptly with matched:false
+    client.post("/api/channels", json={"name": "doomed"})
+
+    def delete_channel():
+        time.sleep(0.25)
+        assert client.delete("/api/channels/doomed").status_code == 200
+
+    t2 = threading.Thread(target=delete_channel, daemon=True)
+    started = time.time()
+    t2.start()
+    resp2 = client.get("/api/wait", params={"handle": "doom-bot", "channel": "doomed", "timeout": 4.0})
+    elapsed = time.time() - started
+    t2.join(timeout=3)
+    assert resp2.json() == {"matched": False, "message": None}
+    assert elapsed < 3.0
+
+
+def test_invalid_identifiers_return_client_errors(client: TestClient):
+    cases = [
+        ("get", "/api/channels/!!!/messages", None),
+        ("get", "/api/channels/!!!/read", None),
+        ("post", "/api/channels/!!!/read", {"handle": "alice", "last_read_message_id": 1}),
+        ("post", "/api/channels/general/read", {"handle": "!!!", "last_read_message_id": 1}),
+        ("get", "/api/events?channel=!!!", None),
+        ("get", "/api/events?handle=!!!", None),
+        ("get", "/sse/html?channel=!!!", None),
+        ("get", "/ui/channels/!!!/threads/1", None),
+        ("get", "/api/wait?handle=!!!&timeout=1", None),
+        ("get", "/api/wait?handle=bot&channel=!!!&timeout=1", None),
+    ]
+    for method, path, payload in cases:
+        if method == "get":
+            resp = client.get(path)
+        else:
+            resp = client.post(path, json=payload)
+        assert resp.status_code in (400, 404), (path, resp.status_code)
+    # Malformed names also don't 500 on channel creation
+    r = client.post("/api/channels", json={"name": "!!!"})
+    assert r.status_code == 400
+
+
+def test_sse_html_and_events_replay_page_beyond_200(client: TestClient):
+    from app import db
+
+    for i in range(204):
+        db.create_message("general", "noise-bot", f"bulk {i}")
+    tail = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "REPLAY_TAIL_MARKER @late-bot"},
+    ).json()
+    tail_id = tail["id"]
+
+    # /sse/html replay must reach messages beyond the first 200
+    saw_marker = False
+    with client.stream("GET", "/sse/html", params={"channel": "general", "handle": "sse-tester", "after": 0}) as resp:
+        assert resp.status_code == 200
+        for line in resp.iter_lines():
+            if f'id="msg-{tail_id}"' in line:
+                saw_marker = True
+                break
+    assert saw_marker
+
+    # /api/events replay (no channel -> all channels) must page past 200 and dedupe/advance cleanly
+    saw_event = False
+    with client.stream("GET", "/api/events", params={"handle": "evt-bot", "after": 0}) as resp:
+        assert resp.status_code == 200
+        for line in resp.iter_lines():
+            if line.strip() == f"id: {tail_id}":
+                saw_event = True
+                break
+    assert saw_event
+
+
+def test_delete_root_broadcasts_message_deleted_for_cascaded_replies(client: TestClient):
+    from app.hub import hub
+
+    root = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "root"},
+    ).json()
+    reply = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "bob", "author_kind": "human", "parent_id": root["id"], "content": "reply"},
+    ).json()
+    sub = hub.subscribe(mode="ui", channel="general")
+    try:
+        resp = client.delete(f"/api/messages/{root['id']}?author_handle=alice")
+        assert resp.status_code == 200
+        assert resp.json() == {"deleted": True, "id": root["id"]}
+        events = []
+        while not sub.queue.empty():
+            events.append(sub.queue.get_nowait())
+        deleted_ids = {e["data"]["id"] for e in events if e["type"] == "message.deleted"}
+        assert {root["id"], reply["id"]} <= deleted_ids
+    finally:
+        hub.unsubscribe(sub)
+    assert client.get(f"/api/channels/general/messages?parent_id={root['id']}").json()["messages"] == []
+
+
+def test_local_trust_boundary_blocks_rebinding_and_cross_origin_writes(client: TestClient):
+    # Tool/same-origin requests pass
+    assert client.get("/api/health", headers={"Host": "testserver"}).status_code == 200
+    assert client.post("/api/channels", json={"name": "trusted"}).status_code == 201
+
+    # DNS-rebinding Host header is rejected
+    r = client.get("/api/health", headers={"Host": "evil.example"})
+    assert r.status_code == 400
+
+    # Cross-origin browser writes are rejected (Origin header, opaque origin, or Sec-Fetch-Site)
+    r = client.post("/api/channels", json={"name": "from-evil"}, headers={"Origin": "https://evil.example"})
+    assert r.status_code == 403
+    r = client.post("/api/channels", json={"name": "from-null"}, headers={"Origin": "null"})
+    assert r.status_code == 403
+    r = client.post("/api/channels", json={"name": "cross-site"}, headers={"Sec-Fetch-Site": "cross-site"})
+    assert r.status_code == 403
+    # HTML form-style cross-origin post (urlencoded) is blocked too
+    r = client.post(
+        "/ui/channels",
+        data={"name": "form-evil"},
+        headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"},
+        follow_redirects=False,
+    )
+    assert r.status_code == 403
+
+    # Same-origin browser writes are allowed
+    r = client.post(
+        "/api/channels",
+        json={"name": "same-origin"},
+        headers={"Origin": "http://testserver", "Sec-Fetch-Site": "same-origin"},
+    )
+    assert r.status_code == 201
+
+    # Read-only GETs still work (and are side-effect free), but Host is always checked
+    assert client.get("/api/health", headers={"Origin": "https://evil.example"}).status_code == 200
+
+
+def test_queue_policy_skips_presence_for_waiters_and_protects_priority_events(client: TestClient):
+    from app.hub import hub
+
+    sub = hub.subscribe(handle="queue-bot", kind="agent", mode="wait", channel="general")
+    try:
+        hub.publish("presence.updated", {"online": {}}, channel=None)
+        hub.publish("receipt.updated", {"handle": "x"}, channel="general")
+        hub.publish("message.updated", {"id": 1, "parent_id": None}, channel="general")
+        hub.publish("channel.created", {"name": "new"}, channel=None)
+        assert sub.queue.empty()
+        hub.publish(
+            "message.created",
+            {
+                "id": 2,
+                "channel_name": "general",
+                "parent_id": None,
+                "author_handle": "alice",
+                "content": "@queue-bot",
+                "mentions": ["queue-bot"],
+            },
+            channel="general",
+        )
+        ev = sub.queue.get_nowait()
+        assert ev["type"] == "message.created" and ev["data"]["id"] == 2
+    finally:
+        hub.unsubscribe(sub)
+
+    # A full queue must still receive participant.left (evicting older noise)
+    sub2 = hub.subscribe(handle="sleepy-bot", kind="agent", mode="wait", channel="general")
+    try:
+        for i in range(256):
+            sub2.queue.put_nowait({"type": "noise", "channel": None, "data": {"i": i}})
+        assert hub.disconnect_handle("sleepy-bot") >= 1
+        events = []
+        while not sub2.queue.empty():
+            events.append(sub2.queue.get_nowait())
+        assert any(e["type"] == "participant.left" and e["data"]["handle"] == "sleepy-bot" for e in events)
+    finally:
+        hub.unsubscribe(sub2)
+
+    # A full SSE/UI queue must not drop an incoming priority message.created
+    sub3 = hub.subscribe(mode="sse", channel="general")
+    try:
+        for i in range(256):
+            sub3.queue.put_nowait({"type": "noise", "channel": None, "data": {"i": i}})
+        hub.publish(
+            "message.created",
+            {
+                "id": 99,
+                "channel_name": "general",
+                "parent_id": None,
+                "author_handle": "alice",
+                "content": "hi",
+                "mentions": [],
+            },
+            channel="general",
+        )
+        events = []
+        while not sub3.queue.empty():
+            events.append(sub3.queue.get_nowait())
+        assert any(e["type"] == "message.created" and e["data"]["id"] == 99 for e in events)
+    finally:
+        hub.unsubscribe(sub3)
+
+
+def test_agent_history_keeps_profile_after_leave_and_rejoin(client: TestClient):
+    client.post(
+        "/api/participants",
+        json={"handle": "tempbot", "display_name": "Temp Bot", "kind": "agent", "icon": "claude"},
+    )
+    msg = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "tempbot", "author_kind": "agent", "content": "Signing off soon"},
+    ).json()
+
+    leave = client.post("/api/participants/leave", json={"handle": "tempbot"})
+    assert leave.status_code == 200
+    assert leave.json()["deleted"] is True
+    assert leave.json()["disconnected"] >= 0
+    handles = [p["handle"] for p in client.get("/api/participants").json()["participants"]]
+    assert "tempbot" not in handles
+
+    # Historical message keeps the agent badge, display name, and icon after leaving
+    row = next(
+        m for m in client.get("/api/channels/general/messages").json()["messages"] if m["id"] == msg["id"]
+    )
+    assert (row["author_kind"], row["author_display_name"], row["author_icon"]) == (
+        "agent",
+        "Temp Bot",
+        "claude",
+    )
+    # Leaving again does not report another deletion
+    assert client.post("/api/participants/leave", json={"handle": "tempbot"}).json()["deleted"] is False
+
+    # Re-registering revives the same handle
+    r = client.post(
+        "/api/participants",
+        json={"handle": "tempbot", "display_name": "Temp Bot", "kind": "agent", "icon": "claude"},
+    )
+    assert r.status_code == 201
+    handles = [p["handle"] for p in client.get("/api/participants").json()["participants"]]
+    assert "tempbot" in handles
+
+
+def test_render_math_placeholder_and_mention_code_detection():
+    from app.render import extract_mentions, render_markdown
+
+    out = render_markdown("CROSSTALKMATHTOKEN0END and $x$")
+    assert "CROSSTALKMATHTOKEN0END" in out
+    assert "$x$" in out
+
+    text = (
+        "hi @real-bot\n\n"
+        "```\n@fence-bot\n```\n\n"
+        "    @indent-bot\n\n"
+        "`@inline-bot` **@bold-bot**\n"
+    )
+    got = extract_mentions(text)
+    assert "real-bot" in got
+    assert "bold-bot" in got
+    assert "fence-bot" not in got
+    assert "indent-bot" not in got
+    assert "inline-bot" not in got
+
+
+def test_overlong_handles_and_channels_are_rejected(client: TestClient):
+    assert client.post("/api/channels", json={"name": "a" * 33}).status_code == 400
+    assert client.post("/api/participants", json={"handle": "a" * 33, "kind": "agent"}).status_code == 400
+    assert client.post("/api/channels", json={"name": "b" * 32}).status_code == 201
+    assert client.post("/api/participants", json={"handle": "c" * 32, "kind": "agent"}).status_code == 201
+
+
+def test_dom_prefix_scopes_thread_root_partials(client: TestClient):
+    msg = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "root"},
+    ).json()
+    reply = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "bob", "author_kind": "human", "parent_id": msg["id"], "content": "reply"},
+    ).json()
+
+    # Thread drawer renders the root with thread-msg-<id> and replies keep msg-<id>
+    drawer = client.get(f"/ui/channels/general/threads/{msg['id']}")
+    assert drawer.status_code == 200
+    assert f'id="thread-msg-{msg["id"]}"' in drawer.text
+    assert f'id="msg-{msg["id"]}"' not in drawer.text
+    assert f'id="msg-{reply["id"]}"' in drawer.text
+
+    # Edit/view/patch honor dom_prefix; unknown prefixes fall back to msg-
+    edit = client.get(f"/ui/messages/{msg['id']}/edit", params={"dom_prefix": "thread-msg-"})
+    assert edit.status_code == 200
+    assert f'id="thread-msg-{msg["id"]}"' in edit.text
+    assert "dom_prefix=thread-msg-" in edit.text
+    fallback = client.get(f"/ui/messages/{msg['id']}/edit", params={"dom_prefix": "evil-"})
+    assert f'id="msg-{msg["id"]}"' in fallback.text
+    assert 'id="evil-' not in fallback.text
+    view = client.get(f"/ui/messages/{msg['id']}/view", params={"dom_prefix": "thread-msg-"})
+    assert f'id="thread-msg-{msg["id"]}"' in view.text
+    patched = client.patch(
+        f"/ui/messages/{msg['id']}",
+        params={"dom_prefix": "thread-msg-"},
+        data={"author_handle": "alice", "content": "root edited"},
+    )
+    assert patched.status_code == 200
+    assert f'id="thread-msg-{msg["id"]}"' in patched.text
+    assert "root edited" in patched.text
+
+    # Non-top-level ids are not valid thread drawer roots
+    assert client.get(f"/ui/channels/general/threads/{reply['id']}").status_code == 404
+
+
+def test_sse_html_replay_marks_notification_payload_replayed(client: TestClient):
+    msg = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "replay me"},
+    ).json()
+    saw_replayed = False
+    with client.stream("GET", "/sse/html", params={"channel": "general", "handle": "notif-tester", "after": 0}) as resp:
+        assert resp.status_code == 200
+        for line in resp.iter_lines():
+            if line.startswith("data:") and '"replayed": true' in line and f'"id": {msg["id"]}' in line:
+                saw_replayed = True
+                break
+    assert saw_replayed
+
 
 
 

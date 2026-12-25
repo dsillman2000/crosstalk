@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import re
+import secrets
 from markdown_it import MarkdownIt
 import nh3
 
@@ -60,41 +61,44 @@ ALLOWED_ATTRIBUTES = {
 
 
 def extract_mentions(text: str) -> list[str]:
-    """Return unique lowercase @handles mentioned outside of code blocks."""
-    parts = _CODE_SPAN_RE.split(text)
+    """Return unique lowercase @handles mentioned outside of code (fenced, indented, or inline)."""
     seen: list[str] = []
-    for i, part in enumerate(parts):
-        if i % 2 == 1:
+    for token in _MD.parse(text):
+        if token.type != "inline":
             continue
-        for match in _MENTION_TEXT_RE.finditer(part):
-            handle = match.group(1).lower()
-            if handle not in seen:
-                seen.append(handle)
+        for child in token.children or []:
+            if child.type != "text":
+                continue
+            for match in _MENTION_TEXT_RE.finditer(child.content):
+                handle = match.group(1).lower()
+                if handle not in seen:
+                    seen.append(handle)
     return seen
 
 
-def _protect_math(text: str) -> tuple[str, list[str]]:
-    """Replace LaTeX math spans outside code blocks with safe placeholders."""
+def _protect_math(text: str) -> tuple[str, list[str], str]:
+    """Replace LaTeX math spans outside code blocks with safe per-render placeholders."""
     tokens: list[str] = []
     parts = _CODE_SPAN_RE.split(text)
     out: list[str] = []
+    nonce = secrets.token_hex(8)
 
     def repl(match: re.Match[str]) -> str:
         idx = len(tokens)
         tokens.append(match.group(0))
-        return f"CROSSTALKMATHTOKEN{idx}END"
+        return f"CROSSTALKMATH{nonce}TOKEN{idx}END"
 
     for i, part in enumerate(parts):
         if i % 2 == 1:
             out.append(part)
         else:
             out.append(_MATH_RE.sub(repl, part))
-    return "".join(out), tokens
+    return "".join(out), tokens, nonce
 
 
-def _restore_math(rendered_html: str, tokens: list[str]) -> str:
+def _restore_math(rendered_html: str, tokens: list[str], nonce: str) -> str:
     for idx, raw_math in enumerate(tokens):
-        placeholder = f"CROSSTALKMATHTOKEN{idx}END"
+        placeholder = f"CROSSTALKMATH{nonce}TOKEN{idx}END"
         escaped = html.escape(raw_math)
         rendered_html = rendered_html.replace(placeholder, escaped)
     return rendered_html
@@ -113,7 +117,7 @@ def _highlight_mentions_in_html(rendered_html: str) -> str:
 
 def render_markdown(text: str) -> str:
     """Render Markdown to sanitized HTML while preserving KaTeX math and @mentions."""
-    protected, math_tokens = _protect_math(text)
+    protected, math_tokens, nonce = _protect_math(text)
     raw_html = _MD.render(protected)
     clean_html = nh3.clean(
         raw_html,
@@ -123,4 +127,4 @@ def render_markdown(text: str) -> str:
         url_schemes={"http", "https", "mailto"},
     )
     with_mentions = _highlight_mentions_in_html(clean_html)
-    return _restore_math(with_mentions, math_tokens)
+    return _restore_math(with_mentions, math_tokens, nonce)

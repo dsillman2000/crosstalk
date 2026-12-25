@@ -20,8 +20,7 @@ from app.hub import hub
 from app.render import extract_mentions, render_markdown
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-LOGO_SVG_PATH = PROJECT_ROOT / "crosstalk.svg"
+LOGO_SVG_PATH = Path(__file__).resolve().parent / "static" / "crosstalk.svg"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 templates.env.globals["render_avatar"] = icons.render_avatar_html
 
@@ -34,6 +33,76 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="Crosstalk", version="0.1.0", lifespan=lifespan)
 
+# ---------------------------------------------------------------------------
+# Local trust boundary (threat model: no auth, localhost-only by default)
+# ---------------------------------------------------------------------------
+
+_LOCAL_HOSTNAMES = {"localhost", "127.0.0.1", "::1"}
+_UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def _allowed_hostnames() -> set[str]:
+    """Hostnames permitted in Host/Origin headers.
+
+    Defaults to loopback names; extend via CROSSTALK_ALLOWED_HOSTS (comma-separated)
+    or CROSSTALK_HOST when explicitly binding a LAN interface.
+    """
+    allowed = set(_LOCAL_HOSTNAMES)
+    for env_name in ("CROSSTALK_HOST", "CROSSTALK_ALLOWED_HOSTS"):
+        for raw in os.environ.get(env_name, "").split(","):
+            item = raw.strip().lower()
+            if item:
+                allowed.add(item.strip("[]"))
+    return allowed
+
+
+def _header_hostname(host_header: str) -> str:
+    value = (host_header or "").strip().lower()
+    if not value:
+        return ""
+    if value.startswith("["):
+        end = value.find("]")
+        return value[1:end] if end != -1 else value
+    return value.rsplit(":", 1)[0] if ":" in value else value
+
+
+def _origin_hostname(origin: str) -> str | None:
+    from urllib.parse import urlsplit
+
+    try:
+        parsed = urlsplit(origin)
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    return parsed.hostname.lower()
+
+
+@app.middleware("http")
+async def local_trust_boundary(request: Request, call_next):
+    """Reject DNS-rebinding hosts and cross-origin browser writes.
+
+    Blocks non-allowlisted Host headers (DNS rebinding) and state-changing
+    requests whose Origin/Sec-Fetch-Site indicates a cross-site page (CSRF),
+    while allowing local tools (no Origin header) and same-origin browser use.
+    """
+    allowed = _allowed_hostnames()
+    hostname = _header_hostname(request.headers.get("host", ""))
+    if hostname and hostname not in allowed:
+        return JSONResponse(status_code=400, content={"detail": f"Host not allowed: {hostname}"})
+
+    if request.method in _UNSAFE_METHODS:
+        origin = request.headers.get("origin")
+        if origin is not None:
+            origin_host = _origin_hostname(origin)
+            if origin_host is None or origin_host not in allowed:
+                return JSONResponse(status_code=403, content={"detail": "Cross-origin request blocked"})
+        fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if fetch_site and fetch_site not in ("same-origin", "same-site", "none"):
+            return JSONResponse(status_code=403, content={"detail": "Cross-site request blocked"})
+
+    return await call_next(request)
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -44,6 +113,31 @@ def enrich_message(msg: dict[str, Any]) -> dict[str, Any]:
     enriched = dict(msg)
     enriched["mentions"] = extract_mentions(msg["content"])
     enriched["html"] = render_markdown(msg["content"])
+    return enriched
+
+
+def enrich_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
+    enriched = dict(receipt)
+    enriched["avatar_html"] = icons.render_avatar_html(
+        receipt["handle"],
+        receipt.get("display_name"),
+        kind=receipt.get("kind", "human"),
+        icon_slug=receipt.get("icon"),
+    )
+    return enriched
+
+
+def record_read_receipt(channel_name: str, handle: str | None, last_read_message_id: int) -> dict[str, Any] | None:
+    if not handle or last_read_message_id <= 0:
+        return None
+    try:
+        updated = db.upsert_read_receipt(channel_name, handle, last_read_message_id)
+    except (KeyError, ValueError):
+        return None
+    if updated is None:
+        return None
+    enriched = enrich_receipt(updated)
+    hub.publish("receipt.updated", enriched, channel=enriched["channel_name"])
     return enriched
 
 
@@ -98,6 +192,22 @@ def wrap_hx_partial(target: str, swap: str, inner_html: str) -> str:
     return f'<hx-partial hx-target="{target}" hx-swap="{swap}">{inner_html}</hx-partial>'
 
 
+def resolve_channel(channel_name: str) -> dict[str, Any]:
+    """Look up a channel, mapping malformed names to 400 and missing ones to 404."""
+    try:
+        ch = db.get_channel(channel_name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if ch is None:
+        raise HTTPException(status_code=404, detail=f"Channel #{channel_name} not found")
+    return ch
+
+
+def normalize_dom_prefix(prefix: str | None) -> str:
+    """Only main-list (`msg-`) and thread-root (`thread-msg-`) DOM id prefixes are valid."""
+    return "thread-msg-" if prefix == "thread-msg-" else "msg-"
+
+
 # ---------------------------------------------------------------------------
 # Pydantic schemas for JSON API
 # ---------------------------------------------------------------------------
@@ -114,7 +224,7 @@ class ParticipantRenameIn(BaseModel):
     old_handle: str
     new_handle: str
     display_name: str | None = None
-    kind: str = Field(default="agent", pattern="^(human|agent)$")
+    kind: str | None = Field(default=None, pattern="^(human|agent)$")
     icon: str | None = None
 
 
@@ -130,6 +240,11 @@ class ChannelIn(BaseModel):
 class ChannelUpdateIn(BaseModel):
     name: str | None = None
     description: str | None = None
+
+
+class ReadReceiptIn(BaseModel):
+    handle: str
+    last_read_message_id: int = Field(ge=1)
 
 
 class MessageIn(BaseModel):
@@ -176,6 +291,7 @@ async def channel_page(request: Request, channel_name: str):
     channels = db.list_channels()
     messages = [enrich_message(m) for m in db.list_messages(channel["name"], limit=100)]
     latest_message_id = db.get_latest_message_id(channel["name"])
+    read_receipts = [enrich_receipt(r) for r in db.list_read_receipts(channel["name"])]
     participants = get_participants_with_presence()
 
     return templates.TemplateResponse(
@@ -186,6 +302,7 @@ async def channel_page(request: Request, channel_name: str):
             "channels": channels,
             "messages": messages,
             "latest_message_id": latest_message_id,
+            "read_receipts": read_receipts,
             "participants": participants,
         },
     )
@@ -193,8 +310,12 @@ async def channel_page(request: Request, channel_name: str):
 
 @app.get("/ui/channels/{channel_name}/threads/{parent_id}", response_class=HTMLResponse)
 async def ui_thread_drawer(request: Request, channel_name: str, parent_id: int):
+    try:
+        norm_channel = db.normalize_channel(channel_name)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Thread parent not found")
     parent = db.get_message(parent_id)
-    if parent is None or parent["channel_name"] != db.normalize_channel(channel_name):
+    if parent is None or parent["channel_name"] != norm_channel or parent["parent_id"] is not None:
         raise HTTPException(status_code=404, detail="Thread parent not found")
     replies = [enrich_message(m) for m in db.list_messages(parent["channel_name"], parent_id=parent_id, limit=200)]
     return templates.TemplateResponse(
@@ -249,26 +370,38 @@ async def ui_create_message(
 
 
 @app.get("/ui/messages/{message_id}/edit", response_class=HTMLResponse)
-async def ui_edit_message_form(request: Request, message_id: int):
+async def ui_edit_message_form(
+    request: Request,
+    message_id: int,
+    dom_prefix: str = Query("msg-"),
+):
     msg = db.get_message(message_id)
     if msg is None:
         raise HTTPException(status_code=404, detail="Message not found")
     return templates.TemplateResponse(
         request=request,
         name="partials/message_edit.html",
-        context={"msg": enrich_message(msg)},
+        context={"msg": enrich_message(msg), "dom_prefix": normalize_dom_prefix(dom_prefix)},
     )
 
 
 @app.get("/ui/messages/{message_id}/view", response_class=HTMLResponse)
-async def ui_view_message(request: Request, message_id: int):
+async def ui_view_message(
+    request: Request,
+    message_id: int,
+    dom_prefix: str = Query("msg-"),
+):
     msg = db.get_message(message_id)
     if msg is None:
         raise HTTPException(status_code=404, detail="Message not found")
     return templates.TemplateResponse(
         request=request,
         name="partials/message.html",
-        context={"msg": enrich_message(msg), "in_thread": msg["parent_id"] is not None},
+        context={
+            "msg": enrich_message(msg),
+            "in_thread": msg["parent_id"] is not None,
+            "dom_prefix": normalize_dom_prefix(dom_prefix),
+        },
     )
 
 
@@ -277,6 +410,7 @@ async def ui_update_message(
     message_id: int,
     author_handle: str = Form(...),
     content: str = Form(...),
+    dom_prefix: str = Query("msg-"),
 ):
     try:
         msg = db.update_message(message_id, author_handle, content)
@@ -292,7 +426,11 @@ async def ui_update_message(
     return HTMLResponse(
         content=render_template_str(
             "partials/message.html",
-            {"msg": enriched, "in_thread": enriched["parent_id"] is not None},
+            {
+                "msg": enriched,
+                "in_thread": enriched["parent_id"] is not None,
+                "dom_prefix": normalize_dom_prefix(dom_prefix),
+            },
         )
     )
 
@@ -308,7 +446,10 @@ async def ui_delete_message(message_id: int, author_handle: str = Query(...)):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+    descendants = deleted.pop("deleted_replies", [])
     hub.publish("message.deleted", deleted, channel=deleted["channel_name"])
+    for reply in descendants:
+        hub.publish("message.deleted", reply, channel=reply["channel_name"])
     return HTMLResponse(content="", status_code=200)
 
 
@@ -346,18 +487,19 @@ def render_message_created_partials(data: dict[str, Any]) -> str:
     return partials
 
 
-def serialize_notification_payload(data: dict[str, Any]) -> str:
-    return json.dumps(
-        {
-            "id": data["id"],
-            "channel_name": data["channel_name"],
-            "parent_id": data.get("parent_id"),
-            "author_handle": data["author_handle"],
-            "author_display_name": data.get("author_display_name") or data["author_handle"],
-            "mentions": data.get("mentions") or [],
-            "content": data.get("content") or "",
-        }
-    )
+def serialize_notification_payload(data: dict[str, Any], *, replayed: bool = False) -> str:
+    payload: dict[str, Any] = {
+        "id": data["id"],
+        "channel_name": data["channel_name"],
+        "parent_id": data.get("parent_id"),
+        "author_handle": data["author_handle"],
+        "author_display_name": data.get("author_display_name") or data["author_handle"],
+        "mentions": data.get("mentions") or [],
+        "content": data.get("content") or "",
+    }
+    if replayed:
+        payload["replayed"] = True
+    return json.dumps(payload)
 
 
 @app.get("/sse/html")
@@ -368,11 +510,14 @@ async def sse_html(
     display_name: str | None = Query(None),
     after: int | None = Query(None),
 ):
-    norm_channel = db.normalize_channel(channel)
+    try:
+        norm_channel = db.normalize_channel(channel)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     norm_handle = None
     if handle:
         try:
-            p = db.upsert_participant(handle, display_name=display_name, kind="human")
+            p = db.ensure_participant(handle, display_name=display_name, kind="human")
             norm_handle = p["handle"]
         except ValueError:
             norm_handle = None
@@ -396,27 +541,35 @@ async def sse_html(
             )
             yield sse_frame(wrap_hx_partial("#participants-list", "innerHTML", initial_presence))
 
-            # Replay any messages missed while disconnected (or during initial page load)
+            # Replay any messages missed while disconnected (or during initial page load),
+            # paging until fully caught up so gaps > 200 messages are never skipped.
             replayed_max_id = cursor or 0
             if cursor is not None:
-                missed = db.list_messages(
-                    norm_channel,
-                    after=cursor,
-                    include_replies=True,
-                    limit=200,
-                )
-                for m in missed:
-                    enriched = enrich_message(m)
-                    replayed_max_id = max(replayed_max_id, enriched["id"])
-                    yield sse_frame(
-                        render_message_created_partials(enriched),
-                        event_id=str(enriched["id"]),
+                replay_cursor = cursor
+                while True:
+                    missed = db.list_messages(
+                        norm_channel,
+                        after=replay_cursor,
+                        include_replies=True,
+                        limit=200,
                     )
-                    yield sse_frame(
-                        serialize_notification_payload(enriched),
-                        event="message.created",
-                        event_id=str(enriched["id"]),
-                    )
+                    if not missed:
+                        break
+                    for m in missed:
+                        enriched = enrich_message(m)
+                        replayed_max_id = max(replayed_max_id, enriched["id"])
+                        yield sse_frame(
+                            render_message_created_partials(enriched),
+                            event_id=str(enriched["id"]),
+                        )
+                        yield sse_frame(
+                            serialize_notification_payload(enriched, replayed=True),
+                            event="message.created",
+                            event_id=str(enriched["id"]),
+                        )
+                    replay_cursor = missed[-1]["id"]
+                    if len(missed) < 200:
+                        break
 
             while True:
                 if await request.is_disconnected():
@@ -447,14 +600,24 @@ async def sse_html(
                 elif etype == "message.updated":
                     msg_html = render_template_str(
                         "partials/message.html",
-                        {"msg": data, "in_thread": data["parent_id"] is not None},
+                        {"msg": data, "in_thread": data["parent_id"] is not None, "dom_prefix": "msg-"},
                     )
-                    yield sse_frame(wrap_hx_partial(f"#msg-{data['id']}", "outerHTML", msg_html))
+                    partials = wrap_hx_partial(f"#msg-{data['id']}", "outerHTML", msg_html)
+                    if data["parent_id"] is None:
+                        # Keep the thread drawer's root copy (distinct DOM id) in sync.
+                        thread_html = render_template_str(
+                            "partials/message.html",
+                            {"msg": data, "in_thread": True, "dom_prefix": "thread-msg-"},
+                        )
+                        partials += wrap_hx_partial(f"#thread-msg-{data['id']}", "outerHTML", thread_html)
+                    yield sse_frame(partials)
 
                 elif etype == "message.deleted":
                     partials = wrap_hx_partial(f"#msg-{data['id']}", "delete", "")
                     pid = data.get("parent_id")
-                    if pid is not None:
+                    if pid is None:
+                        partials += wrap_hx_partial(f"#thread-msg-{data['id']}", "delete", "")
+                    else:
                         parent = db.get_message(pid)
                         if parent is not None:
                             btn_html = render_template_str(
@@ -495,6 +658,9 @@ async def sse_html(
                     )
                     yield sse_frame(wrap_hx_partial("#channels-list", "innerHTML", c_html))
                     yield sse_frame(json.dumps(data), event="channel.deleted")
+
+                elif etype == "receipt.updated":
+                    yield sse_frame(json.dumps(data), event="receipt.updated")
         finally:
             hub.unsubscribe(sub)
 
@@ -610,6 +776,7 @@ async def api_update_channel(channel_name: str, body: ChannelUpdateIn):
         raise HTTPException(status_code=404, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    hub.rename_channel(old_norm, updated["name"])
     hub.publish("channel.renamed", {"old_name": old_norm, "channel": updated}, channel=None)
     return updated
 
@@ -626,6 +793,28 @@ async def api_delete_channel(channel_name: str):
     return {"deleted": True, "name": deleted["name"]}
 
 
+@app.get("/api/channels/{channel_name}/read")
+async def api_list_read_receipts(channel_name: str):
+    ch = resolve_channel(channel_name)
+    receipts = [enrich_receipt(r) for r in db.list_read_receipts(ch["name"])]
+    return {"channel": ch["name"], "receipts": receipts}
+
+
+@app.post("/api/channels/{channel_name}/read")
+async def api_mark_channel_read(channel_name: str, body: ReadReceiptIn):
+    ch = resolve_channel(channel_name)
+    try:
+        norm_handle = db.normalize_handle(body.handle)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    updated = record_read_receipt(ch["name"], norm_handle, body.last_read_message_id)
+    if updated is not None:
+        return {"updated": True, "receipt": updated}
+    # Return current receipt if cursor did not advance
+    existing = next((r for r in db.list_read_receipts(ch["name"]) if r["handle"] == norm_handle), None)
+    return {"updated": False, "receipt": enrich_receipt(existing) if existing else None}
+
+
 @app.get("/api/channels/{channel_name}/messages")
 async def api_list_messages(
     channel_name: str,
@@ -634,9 +823,7 @@ async def api_list_messages(
     include_replies: bool = Query(False),
     limit: int = Query(100, ge=1, le=500),
 ):
-    ch = db.get_channel(channel_name)
-    if ch is None:
-        raise HTTPException(status_code=404, detail=f"Channel #{channel_name} not found")
+    ch = resolve_channel(channel_name)
     msgs = [
         enrich_message(m)
         for m in db.list_messages(
@@ -704,7 +891,10 @@ async def api_delete_message(message_id: int, author_handle: str = Query(...)):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+    descendants = deleted.pop("deleted_replies", [])
     hub.publish("message.deleted", deleted, channel=deleted["channel_name"])
+    for reply in descendants:
+        hub.publish("message.deleted", reply, channel=reply["channel_name"])
     return {"deleted": True, "id": deleted["id"]}
 
 
@@ -716,26 +906,51 @@ async def api_events(
     kind: str = Query("agent", pattern="^(human|agent)$"),
     after: int | None = Query(None),
 ):
-    norm_channel = db.normalize_channel(channel) if channel else None
+    try:
+        norm_channel = db.normalize_channel(channel) if channel else None
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     norm_handle = None
     if handle:
-        p = db.upsert_participant(handle, kind=kind)
+        try:
+            p = db.ensure_participant(handle, kind=kind)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         norm_handle = p["handle"]
+        kind = p["kind"]
 
     sub = hub.subscribe(handle=norm_handle, kind=kind, mode="sse", channel=norm_channel)
 
     async def event_stream():
         nonlocal norm_channel
+        replayed_max_id = after if after is not None else 0
         try:
-            # Replay missed messages if `after` cursor was given
-            if after is not None and norm_channel is not None:
-                for m in db.list_messages(norm_channel, after=after, include_replies=True, limit=200):
-                    enriched = enrich_message(m)
-                    yield sse_frame(
-                        json.dumps(enriched),
-                        event="message.created",
-                        event_id=str(enriched["id"]),
-                    )
+            # Replay missed messages if an `after` cursor was given (paging through
+            # history; supports all channels when `channel` is omitted).
+            if after is not None:
+                replay_cursor = after
+                while True:
+                    if norm_channel is not None:
+                        batch = db.list_messages(
+                            norm_channel, after=replay_cursor, include_replies=True, limit=200
+                        )
+                    else:
+                        batch = db.list_messages_all_channels(after=replay_cursor, include_replies=True, limit=200)
+                    if not batch:
+                        break
+                    for m in batch:
+                        enriched = enrich_message(m)
+                        replayed_max_id = max(replayed_max_id, enriched["id"])
+                        if norm_handle:
+                            record_read_receipt(enriched["channel_name"], norm_handle, enriched["id"])
+                        yield sse_frame(
+                            json.dumps(enriched),
+                            event="message.created",
+                            event_id=str(enriched["id"]),
+                        )
+                    replay_cursor = batch[-1]["id"]
+                    if len(batch) < 200:
+                        break
 
             while True:
                 if await request.is_disconnected():
@@ -747,6 +962,20 @@ async def api_events(
                     continue
                 if event["type"] == "participant.left":
                     break
+                if event["type"] == "channel.renamed":
+                    data = event["data"] or {}
+                    if norm_channel is not None and data.get("old_name") == norm_channel:
+                        norm_channel = data["channel"]["name"]
+                if event["type"] == "message.created" and isinstance(event["data"], dict):
+                    mid = event["data"].get("id")
+                    if isinstance(mid, int):
+                        if mid <= replayed_max_id:
+                            continue
+                        replayed_max_id = mid
+                    if norm_handle:
+                        ch_name = event["data"].get("channel_name")
+                        if ch_name and isinstance(mid, int):
+                            record_read_receipt(ch_name, norm_handle, mid)
                 eid = str(event["data"]["id"]) if isinstance(event["data"], dict) and "id" in event["data"] else None
                 yield sse_frame(json.dumps(event["data"]), event=event["type"], event_id=eid)
         finally:
@@ -782,7 +1011,9 @@ async def api_wait(
 
     if msg is None:
         return {"matched": False, "message": None}
-    return {"matched": True, "message": enrich_message(msg)}
+    enriched = enrich_message(msg)
+    record_read_receipt(enriched["channel_name"], handle, enriched["id"])
+    return {"matched": True, "message": enriched}
 
 
 def run() -> None:
@@ -797,6 +1028,8 @@ def run() -> None:
 
     if args.db:
         os.environ["CROSSTALK_DB"] = args.db
+    if args.host:
+        os.environ["CROSSTALK_HOST"] = args.host
     uvicorn.run("app.main:app", host=args.host, port=args.port, reload=args.reload)
 
 
