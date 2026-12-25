@@ -226,8 +226,22 @@ class EventHub:
                 except asyncio.QueueFull:
                     continue
 
-    def publish(self, event_type: str, payload: dict[str, Any], channel: str | None = None) -> None:
-        event = {"type": event_type, "channel": channel, "data": payload}
+    def publish(
+        self,
+        event_type: str,
+        payload: dict[str, Any],
+        channel: str | None = None,
+        *,
+        event_id: int | None = None,
+        channel_id: int | None = None,
+    ) -> None:
+        event = {
+            "id": event_id,
+            "type": event_type,
+            "channel": channel,
+            "channel_id": channel_id,
+            "data": payload,
+        }
         priority = event_type in PRIORITY_EVENT_TYPES
         for sub in list(self._subscribers):
             # Waiters only care about a tiny event set; don't spam their bounded

@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
 from app import icons
+from app.render import extract_mentions, render_markdown
 
 DEFAULT_DB_PATH = Path(os.environ.get("CROSSTALK_DB", "crosstalk.db"))
 _UNSET = object()
+DEFAULT_EVENT_RETENTION_MAX = 10000
+DEFAULT_EVENT_RETENTION_DAYS = 7.0
 
 HANDLE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$")
 CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -107,6 +111,25 @@ def init_db() -> None:
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (channel_id, participant_handle)
             );
+
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                channel_id INTEGER,
+                message_id INTEGER,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_events_channel_id
+                ON events(channel_id, id);
+            CREATE INDEX IF NOT EXISTS idx_events_created_at
+                ON events(created_at);
+
+            CREATE TABLE IF NOT EXISTS event_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             """
         )
 
@@ -152,6 +175,207 @@ def init_db() -> None:
                 "INSERT INTO channels (name, description, created_at) VALUES (?, ?, ?)",
                 ("general", "Default room for humans and agents", now),
             )
+        _prune_events_in_tx(conn)
+
+
+def _event_retention_limits() -> tuple[int, float]:
+    raw_max = os.environ.get("CROSSTALK_EVENT_RETENTION_MAX")
+    raw_days = os.environ.get("CROSSTALK_EVENT_RETENTION_DAYS")
+    try:
+        max_rows = max(1, int(raw_max)) if raw_max is not None else DEFAULT_EVENT_RETENTION_MAX
+    except ValueError:
+        max_rows = DEFAULT_EVENT_RETENTION_MAX
+    try:
+        max_days = max(0.0, float(raw_days)) if raw_days is not None else DEFAULT_EVENT_RETENTION_DAYS
+    except ValueError:
+        max_days = DEFAULT_EVENT_RETENTION_DAYS
+    return max_rows, max_days
+
+
+def _enrich_message_payload(msg: dict[str, Any]) -> dict[str, Any]:
+    enriched = dict(msg)
+    enriched["mentions"] = extract_mentions(msg["content"])
+    enriched["html"] = render_markdown(msg["content"])
+    return enriched
+
+
+def _enrich_receipt_payload(receipt: dict[str, Any]) -> dict[str, Any]:
+    enriched = dict(receipt)
+    enriched["avatar_html"] = icons.render_avatar_html(
+        receipt["handle"],
+        receipt.get("display_name"),
+        kind=receipt.get("kind", "human"),
+        icon_slug=receipt.get("icon"),
+    )
+    return enriched
+
+
+def _prune_events_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    max_rows: int | None = None,
+    max_age_days: float | None = None,
+) -> int:
+    """Prune events older than max_age_days or beyond the latest max_rows, recording the pruned watermark."""
+    cfg_rows, cfg_days = _event_retention_limits()
+    keep_rows = cfg_rows if max_rows is None else max(1, max_rows)
+    keep_days = cfg_days if max_age_days is None else max(0.0, max_age_days)
+
+    pruned_max_id = 0
+    total_deleted = 0
+
+    if keep_days > 0:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=keep_days)).replace(microsecond=0).isoformat()
+        row = conn.execute(
+            "SELECT MAX(id) AS max_id FROM events WHERE created_at < ?",
+            (cutoff,),
+        ).fetchone()
+        if row and row["max_id"] is not None:
+            pruned_max_id = max(pruned_max_id, int(row["max_id"]))
+            cur = conn.execute("DELETE FROM events WHERE id <= ?", (row["max_id"],))
+            total_deleted += cur.rowcount
+
+    # Enforce row-count cap (keep only the latest `keep_rows` events)
+    cutoff_row = conn.execute(
+        "SELECT id FROM events ORDER BY id DESC LIMIT 1 OFFSET ?",
+        (keep_rows,),
+    ).fetchone()
+    if cutoff_row is not None:
+        cutoff_id = int(cutoff_row["id"])
+        pruned_max_id = max(pruned_max_id, cutoff_id)
+        cur = conn.execute("DELETE FROM events WHERE id <= ?", (cutoff_id,))
+        total_deleted += cur.rowcount
+
+    if pruned_max_id > 0:
+        existing_meta = conn.execute(
+            "SELECT value FROM event_meta WHERE key = 'pruned_through_id'"
+        ).fetchone()
+        prev = int(existing_meta["value"]) if existing_meta else 0
+        new_mark = max(prev, pruned_max_id)
+        conn.execute(
+            """
+            INSERT INTO event_meta (key, value) VALUES ('pruned_through_id', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (str(new_mark),),
+        )
+    return total_deleted
+
+
+def prune_events(*, max_rows: int | None = None, max_age_days: float | None = None) -> int:
+    with connect() as conn:
+        return _prune_events_in_tx(conn, max_rows=max_rows, max_age_days=max_age_days)
+
+
+def _append_event(
+    conn: sqlite3.Connection,
+    *,
+    kind: str,
+    payload: dict[str, Any],
+    channel_id: int | None = None,
+    message_id: int | None = None,
+    created_at: str | None = None,
+) -> dict[str, Any]:
+    ts = created_at or utcnow()
+    payload_json = json.dumps(payload)
+    cur = conn.execute(
+        """
+        INSERT INTO events (kind, channel_id, message_id, payload, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (kind, channel_id, message_id, payload_json, ts),
+    )
+    event_id = int(cur.lastrowid)
+    max_rows, _ = _event_retention_limits()
+    if max_rows <= 500 or event_id % 50 == 0:
+        _prune_events_in_tx(conn)
+    return {
+        "id": event_id,
+        "kind": kind,
+        "channel_id": channel_id,
+        "message_id": message_id,
+        "payload": payload,
+        "created_at": ts,
+    }
+
+
+def get_latest_event_id() -> int:
+    with connect() as conn:
+        row = conn.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM events").fetchone()
+        return int(row["max_id"]) if row else 0
+
+
+def get_event_log_bounds() -> tuple[int, int, int]:
+    """Return (min_event_id, max_event_id, pruned_through_id)."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT COALESCE(MIN(id), 0) AS min_id, COALESCE(MAX(id), 0) AS max_id FROM events"
+        ).fetchone()
+        meta = conn.execute(
+            "SELECT value FROM event_meta WHERE key = 'pruned_through_id'"
+        ).fetchone()
+        pruned_through = int(meta["value"]) if meta else 0
+        return int(row["min_id"]), int(row["max_id"]), pruned_through
+
+
+def list_events(
+    *,
+    after: int = 0,
+    channel_id: int | None = None,
+    include_channel_lifecycle: bool = True,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """Fetch logged events with id > after ordered by ascending id."""
+    limit = max(1, min(limit, 500))
+    if channel_id is not None:
+        if include_channel_lifecycle:
+            sql = """
+                SELECT id, kind, channel_id, message_id, payload, created_at
+                FROM events
+                WHERE id > ?
+                  AND (
+                      channel_id = ?
+                      OR channel_id IS NULL
+                      OR kind IN ('channel.created', 'channel.renamed', 'channel.deleted')
+                  )
+                ORDER BY id ASC
+                LIMIT ?
+            """
+        else:
+            sql = """
+                SELECT id, kind, channel_id, message_id, payload, created_at
+                FROM events
+                WHERE id > ?
+                  AND (channel_id = ? OR channel_id IS NULL)
+                ORDER BY id ASC
+                LIMIT ?
+            """
+        params: tuple[Any, ...] = (after, channel_id, limit)
+    else:
+        sql = """
+            SELECT id, kind, channel_id, message_id, payload, created_at
+            FROM events
+            WHERE id > ?
+            ORDER BY id ASC
+            LIMIT ?
+        """
+        params = (after, limit)
+
+    with connect() as conn:
+        rows = conn.execute(sql, params).fetchall()
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            result.append(
+                {
+                    "id": int(r["id"]),
+                    "kind": r["kind"],
+                    "channel_id": r["channel_id"],
+                    "message_id": r["message_id"],
+                    "payload": json.loads(r["payload"]),
+                    "created_at": r["created_at"],
+                }
+            )
+        return result
 
 
 def list_channels() -> list[dict[str, Any]]:
@@ -179,7 +403,12 @@ def get_channel(name: str) -> dict[str, Any] | None:
         return dict(row) if row else None
 
 
-def create_channel(name: str, description: str = "") -> tuple[dict[str, Any], bool]:
+def create_channel(
+    name: str,
+    description: str = "",
+    *,
+    return_event: bool = False,
+) -> Any:
     norm = normalize_channel(name)
     now = utcnow()
     with connect() as conn:
@@ -188,7 +417,8 @@ def create_channel(name: str, description: str = "") -> tuple[dict[str, Any], bo
             (norm,),
         ).fetchone()
         if existing:
-            return dict(existing), False
+            ch = dict(existing)
+            return (ch, False, None) if return_event else (ch, False)
         cur = conn.execute(
             "INSERT INTO channels (name, description, created_at) VALUES (?, ?, ?)",
             (norm, description.strip(), now),
@@ -197,14 +427,18 @@ def create_channel(name: str, description: str = "") -> tuple[dict[str, Any], bo
             "SELECT id, name, description, created_at FROM channels WHERE id = ?",
             (cur.lastrowid,),
         ).fetchone()
-        return dict(row), True
+        ch = dict(row)
+        ev = _append_event(conn, kind="channel.created", payload=ch, channel_id=ch["id"], created_at=now)
+        return (ch, True, ev) if return_event else (ch, True)
 
 
 def rename_channel(
     old_name: str,
     new_name: str | None = None,
     description: str | None = None,
-) -> dict[str, Any]:
+    *,
+    return_event: bool = False,
+) -> Any:
     norm_old = normalize_channel(old_name)
     norm_new = normalize_channel(new_name) if new_name is not None else norm_old
     if norm_old == "general" and norm_new != "general":
@@ -235,10 +469,17 @@ def rename_channel(
             "SELECT id, name, description, created_at FROM channels WHERE id = ?",
             (existing["id"],),
         ).fetchone()
-        return dict(row)
+        updated = dict(row)
+        ev = _append_event(
+            conn,
+            kind="channel.renamed",
+            payload={"old_name": norm_old, "channel": updated},
+            channel_id=updated["id"],
+        )
+        return (updated, ev) if return_event else updated
 
 
-def delete_channel(name: str) -> dict[str, Any]:
+def delete_channel(name: str, *, return_event: bool = False) -> Any:
     norm = normalize_channel(name)
     if norm == "general":
         raise ValueError("Cannot delete #general")
@@ -252,7 +493,13 @@ def delete_channel(name: str) -> dict[str, Any]:
             raise KeyError(f"Channel #{norm} not found")
         deleted = dict(existing)
         conn.execute("DELETE FROM channels WHERE id = ?", (existing["id"],))
-        return deleted
+        ev = _append_event(
+            conn,
+            kind="channel.deleted",
+            payload=deleted,
+            channel_id=deleted["id"],
+        )
+        return (deleted, ev) if return_event else deleted
 
 
 def _validate_icon(kind: str, icon: Any) -> str | None:
@@ -273,7 +520,9 @@ def upsert_participant(
     display_name: str | None = None,
     kind: str = "human",
     icon: Any = _UNSET,
-) -> dict[str, Any]:
+    *,
+    return_event: bool = False,
+) -> Any:
     norm = normalize_handle(handle)
     if kind not in ("human", "agent"):
         raise ValueError("kind must be 'human' or 'agent'")
@@ -310,7 +559,9 @@ def upsert_participant(
             "SELECT handle, display_name, kind, icon, created_at, last_seen_at FROM participants WHERE handle = ?",
             (norm,),
         ).fetchone()
-        return dict(row)
+        p = dict(row)
+        ev = _append_event(conn, kind="participant.updated", payload=p, created_at=now)
+        return (p, ev) if return_event else p
 
 
 def ensure_participant(
@@ -361,7 +612,9 @@ def rename_participant(
     display_name: str | None = None,
     kind: str | None = None,
     icon: Any = _UNSET,
-) -> dict[str, Any]:
+    *,
+    return_event: bool = False,
+) -> Any:
     norm_old = normalize_handle(old_handle)
     norm_new = normalize_handle(new_handle)
     if kind is not None and kind not in ("human", "agent"):
@@ -441,10 +694,17 @@ def rename_participant(
             "SELECT handle, display_name, kind, icon, created_at, last_seen_at FROM participants WHERE handle = ?",
             (norm_new,),
         ).fetchone()
-        return dict(row)
+        p = dict(row)
+        ev = _append_event(
+            conn,
+            kind="participant.renamed",
+            payload={"old_handle": norm_old, "participant": p},
+            created_at=now,
+        )
+        return (p, ev) if return_event else p
 
 
-def delete_participant(handle: str) -> bool:
+def delete_participant(handle: str, *, return_event: bool = False) -> Any:
     """Mark a participant as departed (keeps message author metadata/icon intact)."""
     norm = normalize_handle(handle)
     now = utcnow()
@@ -454,20 +714,28 @@ def delete_participant(handle: str) -> bool:
             "UPDATE participants SET departed_at = ? WHERE handle = ? AND departed_at IS NULL",
             (now, norm),
         )
-        return cur.rowcount > 0
+        deleted = cur.rowcount > 0
+        ev = (
+            _append_event(conn, kind="participant.left", payload={"handle": norm}, created_at=now)
+            if deleted
+            else None
+        )
+        return (deleted, ev) if return_event else deleted
 
 
 def upsert_read_receipt(
     channel_name: str,
     handle: str,
     last_read_message_id: int,
-) -> dict[str, Any] | None:
+    *,
+    return_event: bool = False,
+) -> Any:
     """Monotonically advance a participant's read receipt in a channel.
 
     Returns the updated receipt dict if the cursor advanced, or None if unchanged.
     """
     if last_read_message_id <= 0:
-        return None
+        return (None, None) if return_event else None
     norm_channel = normalize_channel(channel_name)
     norm_handle = normalize_handle(handle)
     now = utcnow()
@@ -483,7 +751,7 @@ def upsert_read_receipt(
             (ch["id"], norm_handle),
         ).fetchone()
         if existing is not None and existing["last_read_message_id"] >= last_read_message_id:
-            return None
+            return (None, None) if return_event else None
         conn.execute(
             """
             INSERT INTO read_receipts (channel_id, participant_handle, last_read_message_id, updated_at)
@@ -511,7 +779,19 @@ def upsert_read_receipt(
             """,
             (ch["id"], norm_handle),
         ).fetchone()
-        return dict(row) if row else None
+        if not row:
+            return (None, None) if return_event else None
+        receipt = dict(row)
+        enriched = _enrich_receipt_payload(receipt)
+        ev = _append_event(
+            conn,
+            kind="receipt.updated",
+            payload=enriched,
+            channel_id=int(ch["id"]),
+            message_id=int(last_read_message_id),
+            created_at=now,
+        )
+        return (enriched, ev) if return_event else receipt
 
 
 def list_read_receipts(channel_name: str) -> list[dict[str, Any]]:
@@ -663,7 +943,8 @@ def create_message(
     author_display_name: str | None = None,
     author_kind: str = "human",
     author_icon: Any = _UNSET,
-) -> dict[str, Any]:
+    return_event: bool = False,
+) -> Any:
     text = content.strip()
     if not text:
         raise ValueError("Message content cannot be empty")
@@ -721,10 +1002,26 @@ def create_message(
             (channel_id, parent_id, norm_handle, text, now),
         )
         row = conn.execute(_message_select_sql("WHERE m.id = ?"), (cur.lastrowid,)).fetchone()
-        return dict(row)
+        msg = dict(row)
+        enriched = _enrich_message_payload(msg)
+        ev = _append_event(
+            conn,
+            kind="message.created",
+            payload=enriched,
+            channel_id=int(msg["channel_id"]),
+            message_id=int(msg["id"]),
+            created_at=now,
+        )
+        return (enriched, ev) if return_event else msg
 
 
-def update_message(message_id: int, author_handle: str, content: str) -> dict[str, Any]:
+def update_message(
+    message_id: int,
+    author_handle: str,
+    content: str,
+    *,
+    return_event: bool = False,
+) -> Any:
     text = content.strip()
     if not text:
         raise ValueError("Message content cannot be empty")
@@ -744,11 +1041,27 @@ def update_message(message_id: int, author_handle: str, content: str) -> dict[st
             (text, now, message_id),
         )
         row = conn.execute(_message_select_sql("WHERE m.id = ?"), (message_id,)).fetchone()
-        return dict(row)
+        msg = dict(row)
+        enriched = _enrich_message_payload(msg)
+        ev = _append_event(
+            conn,
+            kind="message.updated",
+            payload=enriched,
+            channel_id=int(msg["channel_id"]),
+            message_id=int(msg["id"]),
+            created_at=now,
+        )
+        return (enriched, ev) if return_event else msg
 
 
-def delete_message(message_id: int, author_handle: str) -> dict[str, Any]:
+def delete_message(
+    message_id: int,
+    author_handle: str,
+    *,
+    return_events: bool = False,
+) -> Any:
     norm_handle = normalize_handle(author_handle)
+    now = utcnow()
     with connect() as conn:
         existing = conn.execute(_message_select_sql("WHERE m.id = ?"), (message_id,)).fetchone()
         if existing is None:
@@ -763,5 +1076,28 @@ def delete_message(message_id: int, author_handle: str) -> dict[str, Any]:
             for r in conn.execute(_message_select_sql("WHERE m.parent_id = ?", "ORDER BY m.id ASC"), (message_id,)).fetchall()
         ]
         conn.execute("DELETE FROM messages WHERE id = ?", (message_id,))
+        events = [
+            _append_event(
+                conn,
+                kind="message.deleted",
+                payload=deleted,
+                channel_id=int(deleted["channel_id"]),
+                message_id=int(deleted["id"]),
+                created_at=now,
+            )
+        ]
+        for reply in descendants:
+            events.append(
+                _append_event(
+                    conn,
+                    kind="message.deleted",
+                    payload=reply,
+                    channel_id=int(reply["channel_id"]),
+                    message_id=int(reply["id"]),
+                    created_at=now,
+                )
+            )
+        if return_events:
+            return deleted, events
         deleted["deleted_replies"] = descendants
         return deleted

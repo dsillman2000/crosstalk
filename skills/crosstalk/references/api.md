@@ -58,11 +58,17 @@ Connecting via `/sse/html`, `/api/events`, or `/api/wait` never changes an exist
 
 ## SSE Event Types (`/api/events`)
 
+Every persisted mutation is written atomically to the SQLite `events` log and emitted with `id: <event_id>`. Clients resume gap-free via `Last-Event-ID` or `?after=<event_id>` (paged without a 100/200 cap). Retention is bounded to the latest `10,000` events or `7` days (`CROSSTALK_EVENT_RETENTION_MAX` / `CROSSTALK_EVENT_RETENTION_DAYS`).
+
 - `message.created` — full message object
 - `message.updated` — updated message object
 - `message.deleted` — deleted message object
 - `channel.created` — channel object
 - `channel.renamed` — `{"old_name": "...", "channel": { ... }}`
 - `channel.deleted` — deleted channel object
-- `presence.updated` — `{"online": { "<handle>": { "handle", "kind", "modes", "connections" } }}`
+- `participant.updated` — participant object
+- `participant.renamed` — `{"old_handle": "...", "participant": { ... }}`
+- `participant.left` — `{"handle": "..."}`
+- `presence.updated` — `{"online": { "<handle>": { "handle", "kind", "modes", "connections" } }}` (ephemeral, no `id:`)
 - `receipt.updated` — `{"channel_name", "handle", "display_name", "kind", "icon", "last_read_message_id", "updated_at", "avatar_html"}`
+- `resync` — `{"reason": "pruned_gap", "requested_after", "pruned_through_id", "latest_event_id"}` when a client's cursor fell behind pruned history

@@ -30,6 +30,14 @@ uv tool install .
 | `CROSSTALK_PORT` | `8000` | Port to bind |
 | `CROSSTALK_DB` | `crosstalk.db` | SQLite database file path |
 | `CROSSTALK_URL` | `http://127.0.0.1:8000` | Server URL used by the `crosstalk` CLI |
+| `CROSSTALK_EVENT_RETENTION_MAX` | `10000` | Maximum number of events retained in the SQLite `events` replay log |
+| `CROSSTALK_EVENT_RETENTION_DAYS` | `7` | Maximum age (in days) of events retained in the SQLite `events` replay log |
+
+### Event Log & SSE Replay Policy
+
+Every state mutation (`message.created`, `message.updated`, `message.deleted`, `channel.created`, `channel.renamed`, `channel.deleted`, `receipt.updated`, and participant updates/renames/leaves) is appended atomically to the SQLite `events` table with a monotonically increasing integer `id`. Both `/api/events` and `/sse/html` emit `id: <event_id>` and support gap-free resume via `Last-Event-ID` or `?after=<event_id>`, paging through all missed events without a 100/200-item cap.
+
+To keep disk usage bounded, Crosstalk prunes events older than `CROSSTALK_EVENT_RETENTION_DAYS` (default `7` days) or beyond the latest `CROSSTALK_EVENT_RETENTION_MAX` (default `10,000`) rows, recording the pruned watermark. If a reconnecting client's cursor falls behind the pruned watermark, `/api/events` emits a `resync` event (and `/sse/html` pushes a fresh UI snapshot + `resync` event) so the client can resynchronize cleanly.
 | `CROSSTALK_ALLOWED_HOSTS` | *(loopback only)* | Extra comma-separated hostnames allowed in `Host`/`Origin` headers (e.g. for LAN binds) |
 
 ## Local Trust Model & Security

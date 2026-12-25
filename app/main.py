@@ -127,17 +127,30 @@ def enrich_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
     return enriched
 
 
+def publish_logged_event(ev: dict[str, Any] | None, *, channel: str | None = None) -> None:
+    if ev is None:
+        return
+    hub.publish(
+        ev["kind"],
+        ev["payload"],
+        channel=channel,
+        event_id=ev["id"],
+        channel_id=ev.get("channel_id"),
+    )
+
+
 def record_read_receipt(channel_name: str, handle: str | None, last_read_message_id: int) -> dict[str, Any] | None:
     if not handle or last_read_message_id <= 0:
         return None
     try:
-        updated = db.upsert_read_receipt(channel_name, handle, last_read_message_id)
+        enriched, ev = db.upsert_read_receipt(
+            channel_name, handle, last_read_message_id, return_event=True
+        )
     except (KeyError, ValueError):
         return None
-    if updated is None:
+    if enriched is None:
         return None
-    enriched = enrich_receipt(updated)
-    hub.publish("receipt.updated", enriched, channel=enriched["channel_name"])
+    publish_logged_event(ev, channel=enriched["channel_name"])
     return enriched
 
 
@@ -291,6 +304,7 @@ async def channel_page(request: Request, channel_name: str):
     channels = db.list_channels()
     messages = [enrich_message(m) for m in db.list_messages(channel["name"], limit=100)]
     latest_message_id = db.get_latest_message_id(channel["name"])
+    latest_event_id = db.get_latest_event_id()
     read_receipts = [enrich_receipt(r) for r in db.list_read_receipts(channel["name"])]
     participants = get_participants_with_presence()
 
@@ -302,6 +316,7 @@ async def channel_page(request: Request, channel_name: str):
             "channels": channels,
             "messages": messages,
             "latest_message_id": latest_message_id,
+            "latest_event_id": latest_event_id,
             "read_receipts": read_receipts,
             "participants": participants,
         },
@@ -332,11 +347,11 @@ async def ui_thread_drawer(request: Request, channel_name: str, parent_id: int):
 @app.post("/ui/channels", response_class=HTMLResponse)
 async def ui_create_channel(name: str = Form(...), description: str = Form("")):
     try:
-        channel, created = db.create_channel(name, description)
+        channel, created, ev = db.create_channel(name, description, return_event=True)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if created:
-        hub.publish("channel.created", channel, channel=None)
+        publish_logged_event(ev, channel=None)
     return RedirectResponse(url=f"/c/{channel['name']}", status_code=303)
 
 
@@ -350,21 +365,21 @@ async def ui_create_message(
 ):
     pid = int(parent_id) if parent_id.strip().isdigit() else None
     try:
-        msg = db.create_message(
+        enriched, ev = db.create_message(
             channel_name,
             author_handle,
             content,
             parent_id=pid,
             author_display_name=author_display_name or None,
             author_kind="human",
+            return_event=True,
         )
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    enriched = enrich_message(msg)
-    hub.publish("message.created", enriched, channel=enriched["channel_name"])
+    publish_logged_event(ev, channel=enriched["channel_name"])
     # SSE delivers the message to all connected tabs (including sender), so return empty 204
     return HTMLResponse(content="", status_code=204)
 
@@ -413,7 +428,7 @@ async def ui_update_message(
     dom_prefix: str = Query("msg-"),
 ):
     try:
-        msg = db.update_message(message_id, author_handle, content)
+        enriched, ev = db.update_message(message_id, author_handle, content, return_event=True)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except PermissionError as e:
@@ -421,8 +436,7 @@ async def ui_update_message(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    enriched = enrich_message(msg)
-    hub.publish("message.updated", enriched, channel=enriched["channel_name"])
+    publish_logged_event(ev, channel=enriched["channel_name"])
     return HTMLResponse(
         content=render_template_str(
             "partials/message.html",
@@ -438,7 +452,7 @@ async def ui_update_message(
 @app.delete("/ui/messages/{message_id}", response_class=HTMLResponse)
 async def ui_delete_message(message_id: int, author_handle: str = Query(...)):
     try:
-        deleted = db.delete_message(message_id, author_handle)
+        deleted, events = db.delete_message(message_id, author_handle, return_events=True)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except PermissionError as e:
@@ -446,20 +460,19 @@ async def ui_delete_message(message_id: int, author_handle: str = Query(...)):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    descendants = deleted.pop("deleted_replies", [])
-    hub.publish("message.deleted", deleted, channel=deleted["channel_name"])
-    for reply in descendants:
-        hub.publish("message.deleted", reply, channel=reply["channel_name"])
+    for ev in events:
+        publish_logged_event(ev, channel=ev["payload"]["channel_name"])
     return HTMLResponse(content="", status_code=200)
 
 
 @app.delete("/ui/participants/{handle}", response_class=HTMLResponse)
 async def ui_delete_participant(handle: str):
     try:
-        db.delete_participant(handle)
+        _, ev = db.delete_participant(handle, return_event=True)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     hub.disconnect_handle(handle)
+    publish_logged_event(ev, channel=None)
     hub.publish("presence.updated", {"online": hub.presence_snapshot()}, channel=None)
     return HTMLResponse(content="", status_code=200)
 
@@ -502,6 +515,139 @@ def serialize_notification_payload(data: dict[str, Any], *, replayed: bool = Fal
     return json.dumps(payload)
 
 
+def resolve_sse_cursor(request: Request, after: int | None) -> int | None:
+    cursor = after
+    last_event_id_hdr = request.headers.get("last-event-id", "").strip()
+    if last_event_id_hdr.isdigit():
+        hdr_id = int(last_event_id_hdr)
+        cursor = max(cursor, hdr_id) if cursor is not None else hdr_id
+    return cursor
+
+
+def render_sse_html_event(
+    etype: str,
+    data: dict[str, Any],
+    *,
+    norm_channel: str,
+    event_id: int | None = None,
+    replayed: bool = False,
+) -> tuple[list[str], str]:
+    """Render one event into SSE frame(s) for /sse/html, returning (frames, updated_norm_channel)."""
+    eid = str(event_id) if event_id is not None else None
+    frames: list[str] = []
+
+    if etype == "message.created":
+        frames.append(sse_frame(render_message_created_partials(data), event_id=eid))
+        frames.append(
+            sse_frame(
+                serialize_notification_payload(data, replayed=replayed),
+                event="message.created",
+                event_id=eid,
+            )
+        )
+
+    elif etype == "message.updated":
+        msg_html = render_template_str(
+            "partials/message.html",
+            {"msg": data, "in_thread": data["parent_id"] is not None, "dom_prefix": "msg-"},
+        )
+        partials = wrap_hx_partial(f"#msg-{data['id']}", "outerHTML", msg_html)
+        if data["parent_id"] is None:
+            # Keep the thread drawer's root copy (distinct DOM id) in sync.
+            thread_html = render_template_str(
+                "partials/message.html",
+                {"msg": data, "in_thread": True, "dom_prefix": "thread-msg-"},
+            )
+            partials += wrap_hx_partial(f"#thread-msg-{data['id']}", "outerHTML", thread_html)
+        frames.append(sse_frame(partials, event_id=eid))
+
+    elif etype == "message.deleted":
+        partials = wrap_hx_partial(f"#msg-{data['id']}", "delete", "")
+        pid = data.get("parent_id")
+        if pid is None:
+            partials += wrap_hx_partial(f"#thread-msg-{data['id']}", "delete", "")
+        else:
+            parent = db.get_message(pid)
+            if parent is not None:
+                btn_html = render_template_str(
+                    "partials/reply_button.html",
+                    {"msg": enrich_message(parent)},
+                )
+                partials += wrap_hx_partial(f"#reply-btn-{pid}", "outerHTML", btn_html)
+        frames.append(sse_frame(partials, event_id=eid))
+
+    elif etype in ("presence.updated", "participant.updated", "participant.renamed", "participant.left"):
+        p_html = render_template_str(
+            "partials/participants.html",
+            {"participants": get_participants_with_presence()},
+        )
+        frames.append(sse_frame(wrap_hx_partial("#participants-list", "innerHTML", p_html), event_id=eid))
+
+    elif etype == "channel.created":
+        c_html = render_template_str(
+            "partials/channels.html",
+            {"channels": db.list_channels(), "active_channel_name": norm_channel},
+        )
+        frames.append(sse_frame(wrap_hx_partial("#channels-list", "innerHTML", c_html), event_id=eid))
+
+    elif etype == "channel.renamed":
+        if data.get("old_name") == norm_channel:
+            norm_channel = data["channel"]["name"]
+        c_html = render_template_str(
+            "partials/channels.html",
+            {"channels": db.list_channels(), "active_channel_name": norm_channel},
+        )
+        frames.append(sse_frame(wrap_hx_partial("#channels-list", "innerHTML", c_html), event_id=eid))
+        frames.append(sse_frame(json.dumps(data), event="channel.renamed", event_id=eid))
+
+    elif etype == "channel.deleted":
+        c_html = render_template_str(
+            "partials/channels.html",
+            {"channels": db.list_channels(), "active_channel_name": norm_channel},
+        )
+        frames.append(sse_frame(wrap_hx_partial("#channels-list", "innerHTML", c_html), event_id=eid))
+        frames.append(sse_frame(json.dumps(data), event="channel.deleted", event_id=eid))
+
+    elif etype == "receipt.updated":
+        frames.append(sse_frame(json.dumps(data), event="receipt.updated", event_id=eid))
+
+    return frames, norm_channel
+
+
+def render_sse_html_snapshot(norm_channel: str, *, event_id: int, requested_after: int, pruned_through: int) -> list[str]:
+    """Emit a full UI snapshot + resync event when a client's cursor fell behind pruned events."""
+    eid = str(event_id)
+    msgs = [enrich_message(m) for m in db.list_messages(norm_channel, limit=100)]
+    msgs_html = "".join(
+        render_template_str("partials/message.html", {"msg": m, "in_thread": False})
+        for m in msgs
+    )
+    channels_html = render_template_str(
+        "partials/channels.html",
+        {"channels": db.list_channels(), "active_channel_name": norm_channel},
+    )
+    participants_html = render_template_str(
+        "partials/participants.html",
+        {"participants": get_participants_with_presence()},
+    )
+    partials = (
+        wrap_hx_partial("#messages-list", "innerHTML", msgs_html)
+        + wrap_hx_partial("#channels-list", "innerHTML", channels_html)
+        + wrap_hx_partial("#participants-list", "innerHTML", participants_html)
+    )
+    resync_payload = {
+        "reason": "pruned_gap",
+        "requested_after": requested_after,
+        "pruned_through_id": pruned_through,
+        "latest_event_id": event_id,
+        "read_receipts": [enrich_receipt(r) for r in db.list_read_receipts(norm_channel)],
+    }
+    return [
+        sse_frame(partials, event_id=eid),
+        sse_frame(json.dumps(resync_payload), event="resync", event_id=eid),
+    ]
+
+
 @app.get("/sse/html")
 async def sse_html(
     request: Request,
@@ -514,6 +660,8 @@ async def sse_html(
         norm_channel = db.normalize_channel(channel)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    ch_row = db.get_channel(norm_channel)
+    channel_id = int(ch_row["id"]) if ch_row is not None else None
     norm_handle = None
     if handle:
         try:
@@ -522,13 +670,9 @@ async def sse_html(
         except ValueError:
             norm_handle = None
 
-    # Resolve replay cursor from `after` query param and/or SSE `Last-Event-ID` header
-    cursor = after
-    last_event_id_hdr = request.headers.get("last-event-id", "").strip()
-    if last_event_id_hdr.isdigit():
-        hdr_id = int(last_event_id_hdr)
-        cursor = max(cursor, hdr_id) if cursor is not None else hdr_id
+    cursor = resolve_sse_cursor(request, after)
 
+    # Subscribe BEFORE replaying so live events arriving during replay are buffered (gap-free).
     sub = hub.subscribe(handle=norm_handle, kind="human", mode="ui", channel=norm_channel)
 
     async def event_stream():
@@ -541,35 +685,44 @@ async def sse_html(
             )
             yield sse_frame(wrap_hx_partial("#participants-list", "innerHTML", initial_presence))
 
-            # Replay any messages missed while disconnected (or during initial page load),
-            # paging until fully caught up so gaps > 200 messages are never skipped.
+            # Replay all logged events > cursor (no cap) or emit fresh snapshot on pruned gap.
             replayed_max_id = cursor or 0
             if cursor is not None:
-                replay_cursor = cursor
-                while True:
-                    missed = db.list_messages(
+                _, max_ev_id, pruned_through = db.get_event_log_bounds()
+                if pruned_through > 0 and cursor < pruned_through:
+                    replayed_max_id = max(replayed_max_id, max_ev_id)
+                    for frame in render_sse_html_snapshot(
                         norm_channel,
-                        after=replay_cursor,
-                        include_replies=True,
-                        limit=200,
-                    )
-                    if not missed:
-                        break
-                    for m in missed:
-                        enriched = enrich_message(m)
-                        replayed_max_id = max(replayed_max_id, enriched["id"])
-                        yield sse_frame(
-                            render_message_created_partials(enriched),
-                            event_id=str(enriched["id"]),
+                        event_id=max_ev_id,
+                        requested_after=cursor,
+                        pruned_through=pruned_through,
+                    ):
+                        yield frame
+                else:
+                    replay_cursor = cursor
+                    while True:
+                        batch = db.list_events(
+                            after=replay_cursor,
+                            channel_id=channel_id,
+                            include_channel_lifecycle=True,
+                            limit=200,
                         )
-                        yield sse_frame(
-                            serialize_notification_payload(enriched, replayed=True),
-                            event="message.created",
-                            event_id=str(enriched["id"]),
-                        )
-                    replay_cursor = missed[-1]["id"]
-                    if len(missed) < 200:
-                        break
+                        if not batch:
+                            break
+                        for ev in batch:
+                            replayed_max_id = max(replayed_max_id, ev["id"])
+                            frames, norm_channel = render_sse_html_event(
+                                ev["kind"],
+                                ev["payload"],
+                                norm_channel=norm_channel,
+                                event_id=ev["id"],
+                                replayed=True,
+                            )
+                            for frame in frames:
+                                yield frame
+                        replay_cursor = batch[-1]["id"]
+                        if len(batch) < 200:
+                            break
 
             while True:
                 if await request.is_disconnected():
@@ -580,87 +733,21 @@ async def sse_html(
                     yield ": keepalive\n\n"
                     continue
 
-                etype = event["type"]
-                data = event["data"]
-
-                if etype == "message.created":
-                    if data["id"] <= replayed_max_id:
+                ev_id = event.get("id")
+                if ev_id is not None:
+                    if ev_id <= replayed_max_id:
                         continue
-                    replayed_max_id = data["id"]
-                    yield sse_frame(
-                        render_message_created_partials(data),
-                        event_id=str(data["id"]),
-                    )
-                    yield sse_frame(
-                        serialize_notification_payload(data),
-                        event="message.created",
-                        event_id=str(data["id"]),
-                    )
+                    replayed_max_id = ev_id
 
-                elif etype == "message.updated":
-                    msg_html = render_template_str(
-                        "partials/message.html",
-                        {"msg": data, "in_thread": data["parent_id"] is not None, "dom_prefix": "msg-"},
-                    )
-                    partials = wrap_hx_partial(f"#msg-{data['id']}", "outerHTML", msg_html)
-                    if data["parent_id"] is None:
-                        # Keep the thread drawer's root copy (distinct DOM id) in sync.
-                        thread_html = render_template_str(
-                            "partials/message.html",
-                            {"msg": data, "in_thread": True, "dom_prefix": "thread-msg-"},
-                        )
-                        partials += wrap_hx_partial(f"#thread-msg-{data['id']}", "outerHTML", thread_html)
-                    yield sse_frame(partials)
-
-                elif etype == "message.deleted":
-                    partials = wrap_hx_partial(f"#msg-{data['id']}", "delete", "")
-                    pid = data.get("parent_id")
-                    if pid is None:
-                        partials += wrap_hx_partial(f"#thread-msg-{data['id']}", "delete", "")
-                    else:
-                        parent = db.get_message(pid)
-                        if parent is not None:
-                            btn_html = render_template_str(
-                                "partials/reply_button.html",
-                                {"msg": enrich_message(parent)},
-                            )
-                            partials += wrap_hx_partial(f"#reply-btn-{pid}", "outerHTML", btn_html)
-                    yield sse_frame(partials)
-
-                elif etype == "presence.updated":
-                    p_html = render_template_str(
-                        "partials/participants.html",
-                        {"participants": get_participants_with_presence()},
-                    )
-                    yield sse_frame(wrap_hx_partial("#participants-list", "innerHTML", p_html))
-
-                elif etype == "channel.created":
-                    c_html = render_template_str(
-                        "partials/channels.html",
-                        {"channels": db.list_channels(), "active_channel_name": norm_channel},
-                    )
-                    yield sse_frame(wrap_hx_partial("#channels-list", "innerHTML", c_html))
-
-                elif etype == "channel.renamed":
-                    if data.get("old_name") == norm_channel:
-                        norm_channel = data["channel"]["name"]
-                    c_html = render_template_str(
-                        "partials/channels.html",
-                        {"channels": db.list_channels(), "active_channel_name": norm_channel},
-                    )
-                    yield sse_frame(wrap_hx_partial("#channels-list", "innerHTML", c_html))
-                    yield sse_frame(json.dumps(data), event="channel.renamed")
-
-                elif etype == "channel.deleted":
-                    c_html = render_template_str(
-                        "partials/channels.html",
-                        {"channels": db.list_channels(), "active_channel_name": norm_channel},
-                    )
-                    yield sse_frame(wrap_hx_partial("#channels-list", "innerHTML", c_html))
-                    yield sse_frame(json.dumps(data), event="channel.deleted")
-
-                elif etype == "receipt.updated":
-                    yield sse_frame(json.dumps(data), event="receipt.updated")
+                frames, norm_channel = render_sse_html_event(
+                    event["type"],
+                    event["data"],
+                    norm_channel=norm_channel,
+                    event_id=ev_id,
+                    replayed=False,
+                )
+                for frame in frames:
+                    yield frame
         finally:
             hub.unsubscribe(sub)
 
@@ -697,9 +784,10 @@ async def api_upsert_participant(body: ParticipantIn):
     if "icon" in body.model_fields_set:
         kwargs["icon"] = body.icon
     try:
-        p = db.upsert_participant(body.handle, **kwargs)
+        p, ev = db.upsert_participant(body.handle, **kwargs, return_event=True)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    publish_logged_event(ev, channel=None)
     hub.publish("presence.updated", {"online": hub.presence_snapshot()}, channel=None)
     return p
 
@@ -713,14 +801,16 @@ async def api_rename_participant(body: ParticipantRenameIn):
     if "icon" in body.model_fields_set:
         kwargs["icon"] = body.icon
     try:
-        p = db.rename_participant(
+        p, ev = db.rename_participant(
             body.old_handle,
             body.new_handle,
             **kwargs,
+            return_event=True,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     hub.rename_handle(body.old_handle, p["handle"], kind=p["kind"])
+    publish_logged_event(ev, channel=None)
     hub.publish("presence.updated", {"online": hub.presence_snapshot()}, channel=None)
     return p
 
@@ -729,10 +819,11 @@ async def api_rename_participant(body: ParticipantRenameIn):
 async def api_leave_participant(body: ParticipantLeaveIn):
     try:
         norm = db.normalize_handle(body.handle)
-        deleted = db.delete_participant(norm)
+        deleted, ev = db.delete_participant(norm, return_event=True)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     disconnected = hub.disconnect_handle(norm)
+    publish_logged_event(ev, channel=None)
     hub.publish("presence.updated", {"online": hub.presence_snapshot()}, channel=None)
     return {"left": True, "deleted": deleted, "disconnected": disconnected, "handle": norm}
 
@@ -741,10 +832,11 @@ async def api_leave_participant(body: ParticipantLeaveIn):
 async def api_delete_participant(handle: str):
     try:
         norm = db.normalize_handle(handle)
-        deleted = db.delete_participant(norm)
+        deleted, ev = db.delete_participant(norm, return_event=True)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     disconnected = hub.disconnect_handle(norm)
+    publish_logged_event(ev, channel=None)
     hub.publish("presence.updated", {"online": hub.presence_snapshot()}, channel=None)
     return {"deleted": deleted, "disconnected": disconnected, "handle": norm}
 
@@ -757,11 +849,11 @@ async def api_list_channels():
 @app.post("/api/channels", status_code=201)
 async def api_create_channel(body: ChannelIn):
     try:
-        channel, created = db.create_channel(body.name, body.description)
+        channel, created, ev = db.create_channel(body.name, body.description, return_event=True)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if created:
-        hub.publish("channel.created", channel, channel=None)
+        publish_logged_event(ev, channel=None)
     return JSONResponse(content=channel, status_code=201 if created else 200)
 
 
@@ -771,25 +863,27 @@ async def api_update_channel(channel_name: str, body: ChannelUpdateIn):
         raise HTTPException(status_code=400, detail="Provide name and/or description to update")
     try:
         old_norm = db.normalize_channel(channel_name)
-        updated = db.rename_channel(old_norm, new_name=body.name, description=body.description)
+        updated, ev = db.rename_channel(
+            old_norm, new_name=body.name, description=body.description, return_event=True
+        )
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     hub.rename_channel(old_norm, updated["name"])
-    hub.publish("channel.renamed", {"old_name": old_norm, "channel": updated}, channel=None)
+    publish_logged_event(ev, channel=None)
     return updated
 
 
 @app.delete("/api/channels/{channel_name}")
 async def api_delete_channel(channel_name: str):
     try:
-        deleted = db.delete_channel(channel_name)
+        deleted, ev = db.delete_channel(channel_name, return_event=True)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    hub.publish("channel.deleted", deleted, channel=None)
+    publish_logged_event(ev, channel=None)
     return {"deleted": True, "name": deleted["name"]}
 
 
@@ -847,19 +941,19 @@ async def api_create_message(channel_name: str, body: MessageIn):
     if "author_icon" in body.model_fields_set:
         kwargs["author_icon"] = body.author_icon
     try:
-        msg = db.create_message(
+        enriched, ev = db.create_message(
             channel_name,
             body.author_handle,
             body.content,
             **kwargs,
+            return_event=True,
         )
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    enriched = enrich_message(msg)
-    hub.publish("message.created", enriched, channel=enriched["channel_name"])
+    publish_logged_event(ev, channel=enriched["channel_name"])
     hub.publish("presence.updated", {"online": hub.presence_snapshot()}, channel=None)
     return enriched
 
@@ -867,7 +961,7 @@ async def api_create_message(channel_name: str, body: MessageIn):
 @app.patch("/api/messages/{message_id}")
 async def api_update_message(message_id: int, body: MessageUpdateIn):
     try:
-        msg = db.update_message(message_id, body.author_handle, body.content)
+        enriched, ev = db.update_message(message_id, body.author_handle, body.content, return_event=True)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except PermissionError as e:
@@ -875,15 +969,14 @@ async def api_update_message(message_id: int, body: MessageUpdateIn):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    enriched = enrich_message(msg)
-    hub.publish("message.updated", enriched, channel=enriched["channel_name"])
+    publish_logged_event(ev, channel=enriched["channel_name"])
     return enriched
 
 
 @app.delete("/api/messages/{message_id}")
 async def api_delete_message(message_id: int, author_handle: str = Query(...)):
     try:
-        deleted = db.delete_message(message_id, author_handle)
+        deleted, events = db.delete_message(message_id, author_handle, return_events=True)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except PermissionError as e:
@@ -891,10 +984,8 @@ async def api_delete_message(message_id: int, author_handle: str = Query(...)):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    descendants = deleted.pop("deleted_replies", [])
-    hub.publish("message.deleted", deleted, channel=deleted["channel_name"])
-    for reply in descendants:
-        hub.publish("message.deleted", reply, channel=reply["channel_name"])
+    for ev in events:
+        publish_logged_event(ev, channel=ev["payload"]["channel_name"])
     return {"deleted": True, "id": deleted["id"]}
 
 
@@ -910,6 +1001,9 @@ async def api_events(
         norm_channel = db.normalize_channel(channel) if channel else None
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    ch_row = db.get_channel(norm_channel) if norm_channel is not None else None
+    channel_id = int(ch_row["id"]) if ch_row is not None else None
+
     norm_handle = None
     if handle:
         try:
@@ -919,38 +1013,62 @@ async def api_events(
         norm_handle = p["handle"]
         kind = p["kind"]
 
+    cursor = resolve_sse_cursor(request, after)
+
+    # Subscribe BEFORE replaying so live events arriving during replay are buffered (gap-free).
     sub = hub.subscribe(handle=norm_handle, kind=kind, mode="sse", channel=norm_channel)
 
     async def event_stream():
         nonlocal norm_channel
-        replayed_max_id = after if after is not None else 0
+        replayed_max_id = cursor if cursor is not None else 0
         try:
-            # Replay missed messages if an `after` cursor was given (paging through
-            # history; supports all channels when `channel` is omitted).
-            if after is not None:
-                replay_cursor = after
-                while True:
-                    if norm_channel is not None:
-                        batch = db.list_messages(
-                            norm_channel, after=replay_cursor, include_replies=True, limit=200
+            # Replay all logged events > cursor (no cap) or emit `resync` on a pruned gap.
+            if cursor is not None:
+                _, max_ev_id, pruned_through = db.get_event_log_bounds()
+                if pruned_through > 0 and cursor < pruned_through:
+                    replayed_max_id = max(replayed_max_id, max_ev_id)
+                    yield sse_frame(
+                        json.dumps(
+                            {
+                                "reason": "pruned_gap",
+                                "requested_after": cursor,
+                                "pruned_through_id": pruned_through,
+                                "latest_event_id": max_ev_id,
+                            }
+                        ),
+                        event="resync",
+                        event_id=str(max_ev_id),
+                    )
+                else:
+                    replay_cursor = cursor
+                    while True:
+                        batch = db.list_events(
+                            after=replay_cursor,
+                            channel_id=channel_id,
+                            include_channel_lifecycle=True,
+                            limit=200,
                         )
-                    else:
-                        batch = db.list_messages_all_channels(after=replay_cursor, include_replies=True, limit=200)
-                    if not batch:
-                        break
-                    for m in batch:
-                        enriched = enrich_message(m)
-                        replayed_max_id = max(replayed_max_id, enriched["id"])
-                        if norm_handle:
-                            record_read_receipt(enriched["channel_name"], norm_handle, enriched["id"])
-                        yield sse_frame(
-                            json.dumps(enriched),
-                            event="message.created",
-                            event_id=str(enriched["id"]),
-                        )
-                    replay_cursor = batch[-1]["id"]
-                    if len(batch) < 200:
-                        break
+                        if not batch:
+                            break
+                        for ev in batch:
+                            replayed_max_id = max(replayed_max_id, ev["id"])
+                            ekind = ev["kind"]
+                            epayload = ev["payload"]
+                            if ekind == "channel.renamed" and norm_channel is not None and epayload.get("old_name") == norm_channel:
+                                norm_channel = epayload["channel"]["name"]
+                            if ekind == "message.created" and norm_handle and isinstance(epayload, dict):
+                                ch_name = epayload.get("channel_name")
+                                mid = epayload.get("id")
+                                if ch_name and isinstance(mid, int):
+                                    record_read_receipt(ch_name, norm_handle, mid)
+                            yield sse_frame(
+                                json.dumps(epayload),
+                                event=ekind,
+                                event_id=str(ev["id"]),
+                            )
+                        replay_cursor = batch[-1]["id"]
+                        if len(batch) < 200:
+                            break
 
             while True:
                 if await request.is_disconnected():
@@ -960,23 +1078,24 @@ async def api_events(
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
                     continue
-                if event["type"] == "participant.left":
+                if event["type"] == "participant.left" and event.get("id") is None:
+                    # Internal disconnect signal from hub.disconnect_handle
                     break
+                ev_id = event.get("id")
+                if ev_id is not None:
+                    if ev_id <= replayed_max_id:
+                        continue
+                    replayed_max_id = ev_id
                 if event["type"] == "channel.renamed":
                     data = event["data"] or {}
                     if norm_channel is not None and data.get("old_name") == norm_channel:
                         norm_channel = data["channel"]["name"]
-                if event["type"] == "message.created" and isinstance(event["data"], dict):
+                if event["type"] == "message.created" and norm_handle and isinstance(event["data"], dict):
+                    ch_name = event["data"].get("channel_name")
                     mid = event["data"].get("id")
-                    if isinstance(mid, int):
-                        if mid <= replayed_max_id:
-                            continue
-                        replayed_max_id = mid
-                    if norm_handle:
-                        ch_name = event["data"].get("channel_name")
-                        if ch_name and isinstance(mid, int):
-                            record_read_receipt(ch_name, norm_handle, mid)
-                eid = str(event["data"]["id"]) if isinstance(event["data"], dict) and "id" in event["data"] else None
+                    if ch_name and isinstance(mid, int):
+                        record_read_receipt(ch_name, norm_handle, mid)
+                eid = str(ev_id) if ev_id is not None else None
                 yield sse_frame(json.dumps(event["data"]), event=event["type"], event_id=eid)
         finally:
             hub.unsubscribe(sub)

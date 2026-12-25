@@ -967,6 +967,194 @@ def test_sse_html_replay_marks_notification_payload_replayed(client: TestClient)
     assert saw_replayed
 
 
+def _read_sse_events_until(resp, stop_fn):
+    """Parse SSE frames from a streaming response until stop_fn(events) is True."""
+    import json
+
+    events = []
+    cur_event = "message"
+    cur_id = None
+    data_lines = []
+    for line in resp.iter_lines():
+        if line == "":
+            if data_lines:
+                events.append({"event": cur_event, "id": cur_id, "data": "\n".join(data_lines)})
+                if stop_fn(events):
+                    break
+            cur_event = "message"
+            cur_id = None
+            data_lines = []
+        elif line.startswith(":"):
+            continue
+        elif line.startswith("event:"):
+            cur_event = line[6:].strip()
+        elif line.startswith("id:"):
+            cur_id = line[3:].strip()
+        elif line.startswith("data:"):
+            data_lines.append(line[5:].lstrip(" "))
+    return events
+
+
+def test_event_log_replay_edits_deletes_renames_receipts_via_last_event_id(client: TestClient):
+    import json
+    from app import db
+
+    # Baseline cursor before mutations
+    ch = client.post("/api/channels", json={"name": "alpha", "description": "Initial"}).json()
+    m1 = client.post(
+        "/api/channels/alpha/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "orig"},
+    ).json()
+    baseline_event_id = db.get_latest_event_id()
+
+    # Perform edit, read receipt, second message + delete, and channel rename while client is offline
+    client.patch(f"/api/messages/{m1['id']}", json={"author_handle": "alice", "content": "edited!"})
+    client.post("/api/channels/alpha/read", json={"handle": "bob", "last_read_message_id": m1["id"]})
+    m2 = client.post(
+        "/api/channels/alpha/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "to delete"},
+    ).json()
+    client.delete(f"/api/messages/{m2['id']}?author_handle=alice")
+    client.patch("/api/channels/alpha", json={"name": "beta"})
+    final_event_id = db.get_latest_event_id()
+
+    # Replay via /api/events using Last-Event-ID header on the renamed channel
+    with client.stream(
+        "GET",
+        "/api/events",
+        params={"channel": "beta"},
+        headers={"Last-Event-ID": str(baseline_event_id)},
+    ) as resp:
+        assert resp.status_code == 200
+        evs = _read_sse_events_until(resp, lambda xs: any(x["id"] == str(final_event_id) for x in xs))
+
+    kinds = [e["event"] for e in evs]
+    assert "message.updated" in kinds
+    assert "receipt.updated" in kinds
+    assert "message.created" in kinds
+    assert "message.deleted" in kinds
+    assert "channel.renamed" in kinds
+    # Event IDs are strictly monotonically increasing
+    ids = [int(e["id"]) for e in evs if e["id"] is not None]
+    assert ids == sorted(ids) and len(set(ids)) == len(ids)
+
+    # Also verify /sse/html replays edit, delete, receipt, and rename via Last-Event-ID
+    with client.stream(
+        "GET",
+        "/sse/html",
+        params={"channel": "beta", "handle": "ui-user"},
+        headers={"Last-Event-ID": str(baseline_event_id)},
+    ) as resp:
+        assert resp.status_code == 200
+        html_evs = _read_sse_events_until(
+            resp,
+            lambda xs: any(x["event"] == "channel.renamed" and x["id"] == str(final_event_id) for x in xs),
+        )
+
+    assert any("edited!" in e["data"] for e in html_evs)
+    assert any(e["event"] == "receipt.updated" and json.loads(e["data"])["handle"] == "bob" for e in html_evs)
+    assert any('hx-swap="delete"' in e["data"] and f'#msg-{m2["id"]}' in e["data"] for e in html_evs)
+    assert any(e["event"] == "channel.renamed" for e in html_evs)
+
+
+def test_event_log_all_channel_replay_and_beyond_200(client: TestClient):
+    import json
+    from app import db
+
+    client.post("/api/channels", json={"name": "room-a"})
+    client.post("/api/channels", json={"name": "room-b"})
+    start_cursor = db.get_latest_event_id()
+
+    for i in range(205):
+        ch = "room-a" if i % 2 == 0 else "room-b"
+        db.create_message(ch, "bulk-bot", f"bulk-{i}")
+    end_cursor = db.get_latest_event_id()
+
+    with client.stream("GET", "/api/events", params={"after": start_cursor}) as resp:
+        assert resp.status_code == 200
+        evs = _read_sse_events_until(resp, lambda xs: any(x["id"] == str(end_cursor) for x in xs))
+
+    msg_evs = [e for e in evs if e["event"] == "message.created"]
+    assert len(msg_evs) == 205
+    channels_seen = {json.loads(e["data"])["channel_name"] for e in msg_evs}
+    assert channels_seen == {"room-a", "room-b"}
+
+
+def test_event_log_pruned_gap_emits_resync(client: TestClient, monkeypatch):
+    import json
+    from app import db
+
+    monkeypatch.setenv("CROSSTALK_EVENT_RETENTION_MAX", "5")
+    for i in range(10):
+        db.create_message("general", "alice", f"msg {i}")
+    db.prune_events(max_rows=5)
+
+    _, max_id, pruned_through = db.get_event_log_bounds()
+    assert pruned_through >= 5
+
+    # /api/events emits `resync` when client's cursor is behind pruned_through
+    with client.stream("GET", "/api/events", headers={"Last-Event-ID": "1"}) as resp:
+        assert resp.status_code == 200
+        evs = _read_sse_events_until(resp, lambda xs: any(x["event"] == "resync" for x in xs))
+    resync = next(e for e in evs if e["event"] == "resync")
+    payload = json.loads(resync["data"])
+    assert payload["reason"] == "pruned_gap"
+    assert payload["requested_after"] == 1
+    assert payload["pruned_through_id"] == pruned_through
+    assert payload["latest_event_id"] == max_id
+    assert resync["id"] == str(max_id)
+
+    # /sse/html emits a fresh snapshot + `resync` event
+    with client.stream("GET", "/sse/html", params={"channel": "general"}, headers={"Last-Event-ID": "1"}) as resp:
+        assert resp.status_code == 200
+        html_evs = _read_sse_events_until(resp, lambda xs: any(x["event"] == "resync" for x in xs))
+    assert any('#messages-list' in e["data"] and 'hx-swap="innerHTML"' in e["data"] for e in html_evs)
+    assert any(e["event"] == "resync" for e in html_evs)
+
+
+def test_event_log_live_vs_replay_payload_equality(client: TestClient):
+    import json
+    from app import db
+    from app.hub import hub
+
+    client.post("/api/channels", json={"name": "eq-room"})
+    cursor = db.get_latest_event_id()
+
+    # Subscribe to hub to capture the exact live events published by routes
+    sub = hub.subscribe(mode="sse", channel=None)
+    try:
+        m = client.post(
+            "/api/channels/eq-room/messages",
+            json={"author_handle": "alice", "author_kind": "human", "content": "Hello **world** @bob"},
+        ).json()
+        client.patch(f"/api/messages/{m['id']}", json={"author_handle": "alice", "content": "Edited **world**"})
+        client.post("/api/channels/eq-room/read", json={"handle": "bob", "last_read_message_id": m["id"]})
+        client.delete(f"/api/messages/{m['id']}?author_handle=alice")
+        client.patch("/api/channels/eq-room", json={"name": "eq-room-2"})
+
+        live_by_id = {}
+        while not sub.queue.empty():
+            ev = sub.queue.get_nowait()
+            if ev.get("id") is not None:
+                live_by_id[ev["id"]] = (ev["type"], ev["data"])
+    finally:
+        hub.unsubscribe(sub)
+
+    assert len(live_by_id) >= 5
+    max_live_id = max(live_by_id)
+
+    # Replay the exact same range from /api/events
+    with client.stream("GET", "/api/events", params={"after": cursor}) as resp:
+        assert resp.status_code == 200
+        replayed = _read_sse_events_until(resp, lambda xs: any(x["id"] == str(max_live_id) for x in xs))
+
+    replayed_by_id = {int(e["id"]): (e["event"], json.loads(e["data"])) for e in replayed if e["id"] is not None}
+    for eid, live_pair in live_by_id.items():
+        assert eid in replayed_by_id, f"Missing event {eid} in replay"
+        assert replayed_by_id[eid] == live_pair, f"Payload mismatch for event {eid}"
+
+
+
 
 
 

@@ -1477,6 +1477,7 @@
 
   <script>
     const ACTIVE_CHANNEL = {{ active_channel.name | tojson }};
+    let lastEventId = {{ latest_event_id | default(0) | tojson }};
     let lastMessageId = {{ latest_message_id | tojson }};
     const channelReceipts = new Map(
       ({{ read_receipts | tojson }} || []).map((r) => [r.handle, r])
@@ -1532,6 +1533,13 @@
       if (!pill) return;
       pill.textContent = label;
       pill.classList.toggle("disconnected", !connected);
+    }
+
+    function trackEventId(id) {
+      const parsed = parseInt(id, 10);
+      if (!Number.isNaN(parsed) && parsed > lastEventId) {
+        lastEventId = parsed;
+      }
     }
 
     function trackMessageId(id) {
@@ -1916,7 +1924,7 @@
         channel: ACTIVE_CHANNEL,
         handle: handle,
         display_name: displayName,
-        after: String(lastMessageId),
+        after: String(lastEventId),
       });
       setSSEStatus("connecting", false);
       const source = new EventSource(`/sse/html?${params.toString()}`);
@@ -1930,16 +1938,18 @@
 
       source.onmessage = (evt) => {
         if (sseSource !== source) return;
-        if (evt.lastEventId) trackMessageId(evt.lastEventId);
+        if (evt.lastEventId) trackEventId(evt.lastEventId);
         if (evt.data) applySSEPartials(evt.data);
       };
 
       source.addEventListener("message.created", (evt) => {
         if (sseSource !== source) return;
-        if (evt.lastEventId) trackMessageId(evt.lastEventId);
+        if (evt.lastEventId) trackEventId(evt.lastEventId);
         if (!evt.data) return;
         try {
-          maybeNotifyMessage(JSON.parse(evt.data));
+          const msg = JSON.parse(evt.data);
+          if (msg && msg.id) trackMessageId(msg.id);
+          maybeNotifyMessage(msg);
         } catch (err) {
           console.error("Failed to parse message.created event:", err);
         }
@@ -1948,6 +1958,7 @@
 
       source.addEventListener("receipt.updated", (evt) => {
         if (sseSource !== source || !evt.data) return;
+        if (evt.lastEventId) trackEventId(evt.lastEventId);
         try {
           const receipt = JSON.parse(evt.data);
           if (receipt && receipt.handle) {
@@ -1956,6 +1967,24 @@
           }
         } catch (err) {
           console.error("Failed to parse receipt.updated event:", err);
+        }
+      });
+
+      source.addEventListener("resync", (evt) => {
+        if (sseSource !== source || !evt.data) return;
+        if (evt.lastEventId) trackEventId(evt.lastEventId);
+        try {
+          const payload = JSON.parse(evt.data);
+          if (Array.isArray(payload.read_receipts)) {
+            channelReceipts.clear();
+            for (const r of payload.read_receipts) {
+              if (r && r.handle) channelReceipts.set(r.handle, r);
+            }
+            renderReadReceipts();
+          }
+          enhanceContent(document);
+        } catch (err) {
+          console.error("Failed to handle resync event:", err);
         }
       });
 
