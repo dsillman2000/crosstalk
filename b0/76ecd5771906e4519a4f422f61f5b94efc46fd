@@ -1,0 +1,28 @@
+README.md
+  h_4cc74772b10fd4 41-45
+app/cli.py
+  h_4cc74772b10fd4 300-417
+app/db.py
+  h_4cc74772b10fd4 157-173,338-424,565,569,588-596,606,611,641-648,658-663,665,678-685,753-760,896-908,918-924,927,936-944,1352-1360,1394-1406
+app/export.py
+  h_4cc74772b10fd4 1-141
+app/routers/api.py
+  h_4cc74772b10fd4 8,10,91-97,110-115,301-347
+skills/crosstalk/references/api.md
+  h_4cc74772b10fd4 29-30
+tests/test_api.py
+  h_4cc74772b10fd4 1568-1724
+tests/test_cli.py
+  h_4cc74772b10fd4 25-26,234-275
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b076ecd5771906e4519a4f422f61f5b94efc46fd",
+  "prompts": {},
+  "humans": {
+    "h_4cc74772b10fd4": {
+      "author": "dsillman2000 <dsillman2000@yahoo.com>"
+    }
+  }
+}
