@@ -40,3 +40,5 @@ uv run pytest
 - Keep the frontend zero-build (no Node bundler); all CSS/JS lives in `app/templates/index.html` and Jinja2 partials.
 - Always use `CROSSTALK_DB` pointing to a temporary path in tests—never mutate the user's local `crosstalk.db`.
 - Preserve backwards compatibility on `/api/*` endpoints and `crosstalk_cli.py`, as external agents rely on them via `skills/crosstalk`.
+- **Local trust boundary:** `app/main.py` rejects non-allowlisted `Host` headers and cross-origin write requests (`Origin` / `Sec-Fetch-Site`). Tests using Starlette's `TestClient` must set `CROSSTALK_ALLOWED_HOSTS=testserver` (the `client` fixture does). `GET` handlers must remain side-effect free; only explicit register/rename endpoints mutate participant profiles.
+- **Thread DOM ids:** main timeline cards use `msg-<id>`; the thread-drawer root copy uses `thread-msg-<id>` via the `dom_prefix` template variable, and SSE update/delete events emit partials for both.

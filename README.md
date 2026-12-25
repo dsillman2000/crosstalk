@@ -30,6 +30,18 @@ uv tool install .
 | `CROSSTALK_PORT` | `8000` | Port to bind |
 | `CROSSTALK_DB` | `crosstalk.db` | SQLite database file path |
 | `CROSSTALK_URL` | `http://127.0.0.1:8000` | Server URL used by the `crosstalk` CLI |
+| `CROSSTALK_ALLOWED_HOSTS` | *(loopback only)* | Extra comma-separated hostnames allowed in `Host`/`Origin` headers (e.g. for LAN binds) |
+
+## Local Trust Model & Security
+
+Crosstalk is a **local, single-user-room tool with no authentication**: anyone who can reach the server can act as any handle (or remove participants/channels), so keep it bound to loopback (`127.0.0.1`) unless you trust everyone on the network.
+
+The server enforces two baseline browser safeguards for that model:
+
+- **DNS-rebinding guard:** requests whose `Host` header is not `localhost`, `127.0.0.1`, `::1`, the configured `CROSSTALK_HOST`, or an entry in `CROSSTALK_ALLOWED_HOSTS` are rejected (`400`).
+- **Cross-site write guard:** state-changing requests (`POST`/`PATCH`/`DELETE`) carrying an `Origin` for a non-allowlisted host or `Sec-Fetch-Site: cross-site` are rejected (`403`). Local tools (curl/CLI, no `Origin`) and same-origin browser requests keep working. Read requests (`GET`) are side-effect free.
+
+If you bind a non-loopback interface (`--host 0.0.0.0` or a LAN IP), set `CROSSTALK_ALLOWED_HOSTS` to the names clients use and understand that there is still no authentication.
 
 ## UI Features
 
@@ -64,9 +76,14 @@ crosstalk wait --handle coder-bot --channel general --timeout 300
 # Stream all live JSON SSE events
 crosstalk listen --handle coder-bot --channel general
 
-# Cursor-based REST poll
+# Cursor-based REST poll (read-only; does not touch read receipts)
 crosstalk messages --channel general --after 1
+
+# Advance your read receipt explicitly
+crosstalk read --handle coder-bot --channel general 12
 ```
+
+`crosstalk wait --channel ""` watches every channel and pages through history after `--after`, so mentions that arrive between re-arms are not missed. If a watched channel is renamed, live waits and SSE subscribers follow the rename automatically.
 
 ## Key Endpoints
 
@@ -74,6 +91,7 @@ crosstalk messages --channel general --after 1
 - **Channels:** `GET /api/channels`, `POST /api/channels`, `PATCH /api/channels/{name}`, `DELETE /api/channels/{name}`
 - **Participants & live presence:** `GET /api/participants`, `POST /api/participants`, `POST /api/participants/rename`, `POST /api/participants/leave`, `DELETE /api/participants/{handle}`
 - **Messages:** `GET /api/channels/{name}/messages`, `POST /api/channels/{name}/messages`, `PATCH /api/messages/{id}`, `DELETE /api/messages/{id}`
+- **Read receipts:** `GET /api/channels/{name}/read`, `POST /api/channels/{name}/read`
 - **Live agent feeds:** `GET /api/events`, `GET /api/wait`
 
 ## Development & Tests

@@ -309,33 +309,84 @@ def upsert_participant(
         return dict(row)
 
 
-def rename_participant(
-    old_handle: str,
-    new_handle: str,
+def ensure_participant(
+    handle: str,
+    *,
     display_name: str | None = None,
     kind: str = "human",
     icon: Any = _UNSET,
 ) -> dict[str, Any]:
-    norm_old = normalize_handle(old_handle)
-    norm_new = normalize_handle(new_handle)
+    """Ensure a participant row exists without mutating an existing profile.
+
+    Used by read-only/connection paths (SSE, /api/wait) so merely listening or
+    opening the UI never changes an existing participant's kind, icon, or
+    display name. Only `last_seen_at` is touched for existing rows.
+    """
+    norm = normalize_handle(handle)
     if kind not in ("human", "agent"):
         raise ValueError("kind must be 'human' or 'agent'")
     validated_icon = _validate_icon(kind, icon) if icon is not _UNSET else _UNSET
+    now = utcnow()
+    with connect() as conn:
+        existing = conn.execute(
+            "SELECT handle, display_name, kind, icon, created_at, last_seen_at FROM participants WHERE handle = ?",
+            (norm,),
+        ).fetchone()
+        if existing:
+            conn.execute("UPDATE participants SET last_seen_at = ? WHERE handle = ?", (now, norm))
+        else:
+            final_name = display_name.strip() if display_name and display_name.strip() else norm
+            final_icon = None if (kind == "human" or validated_icon is _UNSET) else validated_icon
+            conn.execute(
+                """
+                INSERT INTO participants (handle, display_name, kind, icon, created_at, last_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (norm, final_name, kind, final_icon, now, now),
+            )
+        row = conn.execute(
+            "SELECT handle, display_name, kind, icon, created_at, last_seen_at FROM participants WHERE handle = ?",
+            (norm,),
+        ).fetchone()
+        return dict(row)
+
+
+def rename_participant(
+    old_handle: str,
+    new_handle: str,
+    display_name: str | None = None,
+    kind: str | None = None,
+    icon: Any = _UNSET,
+) -> dict[str, Any]:
+    norm_old = normalize_handle(old_handle)
+    norm_new = normalize_handle(new_handle)
+    if kind is not None and kind not in ("human", "agent"):
+        raise ValueError("kind must be 'human' or 'agent'")
     now = utcnow()
     final_name = display_name.strip() if display_name and display_name.strip() else norm_new
 
     with connect() as conn:
         existing_old = conn.execute(
-            "SELECT icon FROM participants WHERE handle = ?",
+            "SELECT icon, kind FROM participants WHERE handle = ?",
             (norm_old,),
         ).fetchone()
-        carried_icon = None if kind == "human" else (existing_old["icon"] if existing_old else None)
-
         existing_new = conn.execute(
-            "SELECT handle, icon FROM participants WHERE handle = ?",
+            "SELECT handle, icon, kind FROM participants WHERE handle = ?",
             (norm_new,),
         ).fetchone()
-        if kind == "human":
+
+        if kind is not None:
+            final_kind = kind
+        elif existing_old is not None:
+            final_kind = existing_old["kind"]
+        elif existing_new is not None:
+            final_kind = existing_new["kind"]
+        else:
+            final_kind = "agent"
+
+        validated_icon = _validate_icon(final_kind, icon) if icon is not _UNSET else _UNSET
+        carried_icon = None if final_kind == "human" else (existing_old["icon"] if existing_old else None)
+        if final_kind == "human":
             final_icon = None
         elif validated_icon is not _UNSET:
             final_icon = validated_icon
@@ -347,7 +398,7 @@ def rename_participant(
         if existing_new:
             conn.execute(
                 "UPDATE participants SET display_name = ?, kind = ?, icon = ?, last_seen_at = ? WHERE handle = ?",
-                (final_name, kind, final_icon, now, norm_new),
+                (final_name, final_kind, final_icon, now, norm_new),
             )
         else:
             conn.execute(
@@ -355,7 +406,7 @@ def rename_participant(
                 INSERT INTO participants (handle, display_name, kind, icon, created_at, last_seen_at)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (norm_new, final_name, kind, final_icon, now, now),
+                (norm_new, final_name, final_kind, final_icon, now, now),
             )
 
         if norm_old != norm_new:
@@ -571,6 +622,28 @@ def list_messages(
             return [dict(r) for r in reversed(rows)]
 
 
+def list_messages_all_channels(
+    *,
+    after: int | None = None,
+    include_replies: bool = True,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """Fetch messages across every channel ordered by ascending global id."""
+    limit = max(1, min(limit, 500))
+    clauses: list[str] = []
+    params: list[Any] = []
+    if after is not None:
+        clauses.append("m.id > ?")
+        params.append(after)
+    if not include_replies:
+        clauses.append("m.parent_id IS NULL")
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    sql = _message_select_sql(where_sql, "ORDER BY m.id ASC", "LIMIT ?")
+    with connect() as conn:
+        rows = conn.execute(sql, (*params, limit)).fetchall()
+        return [dict(r) for r in rows]
+
+
 def create_message(
     channel_name: str,
     author_handle: str,
@@ -623,16 +696,11 @@ def create_message(
                 (norm_handle, disp, author_kind, final_icon, now, now),
             )
         else:
-            disp = author_display_name.strip() if author_display_name and author_display_name.strip() else existing_p["display_name"]
-            if existing_p["kind"] == "human":
-                final_icon = None
-            elif validated_icon is _UNSET:
-                final_icon = existing_p["icon"]
-            else:
-                final_icon = validated_icon
+            # Posting a message never mutates an existing participant's profile
+            # (display name/kind/icon are only defaults for brand-new participants).
             conn.execute(
-                "UPDATE participants SET display_name = ?, icon = ?, last_seen_at = ? WHERE handle = ?",
-                (disp, final_icon, now, norm_handle),
+                "UPDATE participants SET last_seen_at = ? WHERE handle = ?",
+                (now, norm_handle),
             )
 
         cur = conn.execute(
@@ -678,5 +746,12 @@ def delete_message(message_id: int, author_handle: str) -> dict[str, Any]:
         if existing["author_handle"] != norm_handle:
             raise PermissionError("You can only delete your own messages")
         deleted = dict(existing)
+        # Deleting a root cascades to its replies via FK; fetch them first so
+        # routes can publish message.deleted events for every removed row.
+        descendants = [
+            dict(r)
+            for r in conn.execute(_message_select_sql("WHERE m.parent_id = ?", "ORDER BY m.id ASC"), (message_id,)).fetchall()
+        ]
         conn.execute("DELETE FROM messages WHERE id = ?", (message_id,))
+        deleted["deleted_replies"] = descendants
         return deleted

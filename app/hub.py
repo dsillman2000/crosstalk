@@ -9,6 +9,11 @@ from typing import Any
 from app import db
 from app.render import extract_mentions
 
+# Event types a blocking /api/wait subscriber actually consumes. Presence,
+# receipts, and edit/delete events must never fill (and evict) wait queues.
+WAIT_EVENT_TYPES = frozenset({"message.created", "participant.left", "channel.renamed", "channel.deleted"})
+PRIORITY_EVENT_TYPES = WAIT_EVENT_TYPES
+
 
 @dataclass(eq=False)
 class Subscriber:
@@ -60,13 +65,30 @@ class EventHub:
             if sub.handle == norm:
                 self._subscribers.discard(sub)
                 removed += 1
-                try:
-                    sub.queue.put_nowait({"type": "participant.left", "channel": None, "data": {"handle": norm}})
-                except asyncio.QueueFull:
-                    pass
+                self._enqueue(
+                    sub,
+                    {"type": "participant.left", "channel": None, "data": {"handle": norm}},
+                    priority=True,
+                )
         if removed:
             self._broadcast_presence()
         return removed
+
+    def rename_channel(self, old_name: str, new_name: str) -> int:
+        """Update live subscribers watching a channel when that channel is renamed."""
+        try:
+            norm_old = db.normalize_channel(old_name)
+            norm_new = db.normalize_channel(new_name)
+        except ValueError:
+            return 0
+        if norm_old == norm_new:
+            return 0
+        updated = 0
+        for sub in list(self._subscribers):
+            if sub.channel == norm_old:
+                sub.channel = norm_new
+                updated += 1
+        return updated
 
     def rename_handle(self, old_handle: str, new_handle: str, *, kind: str | None = None) -> int:
         """Update live subscriber handles when a participant renames itself."""
@@ -110,23 +132,75 @@ class EventHub:
             for h, info in active.items()
         }
 
-    def publish(self, event_type: str, payload: dict[str, Any], channel: str | None = None) -> None:
-        event = {"type": event_type, "channel": channel, "data": payload}
-        for sub in list(self._subscribers):
-            if sub.channel and channel and sub.channel != channel and event_type != "presence.updated":
-                continue
-            try:
-                sub.queue.put_nowait(event)
-            except asyncio.QueueFull:
+    def _enqueue(self, sub: Subscriber, event: dict[str, Any], *, priority: bool = False) -> None:
+        try:
+            sub.queue.put_nowait(event)
+        except asyncio.QueueFull:
+            if not priority:
                 # Drop oldest event if a consumer is stalled
                 try:
                     sub.queue.get_nowait()
-                    sub.queue.put_nowait(event)
                 except asyncio.QueueEmpty:
                     pass
+                try:
+                    sub.queue.put_nowait(event)
+                except asyncio.QueueFull:
+                    pass
+                return
+            # Priority events (mentions, leaves, channel lifecycle) must not be
+            # lost behind a stalled backlog: make room until the event fits.
+            while True:
+                try:
+                    sub.queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                try:
+                    sub.queue.put_nowait(event)
+                    return
+                except asyncio.QueueFull:
+                    continue
+
+    def publish(self, event_type: str, payload: dict[str, Any], channel: str | None = None) -> None:
+        event = {"type": event_type, "channel": channel, "data": payload}
+        priority = event_type in PRIORITY_EVENT_TYPES
+        for sub in list(self._subscribers):
+            # Waiters only care about a tiny event set; don't spam their bounded
+            # queues with presence/receipt/update churn.
+            if sub.mode == "wait" and event_type not in WAIT_EVENT_TYPES:
+                continue
+            if sub.channel and channel and sub.channel != channel and event_type != "presence.updated":
+                continue
+            self._enqueue(sub, event, priority=priority)
 
     def _broadcast_presence(self) -> None:
         self.publish("presence.updated", {"online": self.presence_snapshot()}, channel=None)
+
+    def _scan_recent_matches(
+        self,
+        *,
+        norm_handle: str,
+        norm_channel: str | None,
+        mentions_only: bool,
+        after: int | None,
+    ) -> dict[str, Any] | None:
+        """Return the earliest matching message with id > after, paging through history."""
+        if after is None:
+            return None
+        cursor = after
+        page_size = 200
+        while True:
+            if norm_channel is not None:
+                batch = db.list_messages(norm_channel, after=cursor, include_replies=True, limit=page_size)
+            else:
+                batch = db.list_messages_all_channels(after=cursor, include_replies=True, limit=page_size)
+            if not batch:
+                return None
+            for msg in batch:
+                if _matches_wait(msg, norm_handle, mentions_only):
+                    return msg
+            cursor = batch[-1]["id"]
+            if len(batch) < page_size:
+                return None
 
     async def wait_for_message(
         self,
@@ -141,24 +215,32 @@ class EventHub:
         norm_handle = db.normalize_handle(handle)
         norm_channel = db.normalize_channel(channel) if channel else None
 
+        # Ensure participant exists (without mutating an existing profile) even
+        # when the fast-path below matches immediately.
+        participant = db.ensure_participant(norm_handle, kind=kind)
+        live_kind = participant["kind"]
+
         # Fast-path: check already-arrived messages before subscribing/broadcasting presence
-        if after is not None and norm_channel is not None:
-            recent = db.list_messages(norm_channel, after=after, include_replies=True, limit=100)
-            for msg in recent:
-                if _matches_wait(msg, norm_handle, mentions_only):
-                    return msg
+        match = self._scan_recent_matches(
+            norm_handle=norm_handle,
+            norm_channel=norm_channel,
+            mentions_only=mentions_only,
+            after=after,
+        )
+        if match is not None:
+            return match
 
-        # Ensure participant exists so it shows up in the sidebar with listening badge
-        db.upsert_participant(norm_handle, kind=kind)
-
-        sub = self.subscribe(handle=norm_handle, kind=kind, mode="wait", channel=norm_channel)
+        sub = self.subscribe(handle=norm_handle, kind=live_kind, mode="wait", channel=norm_channel)
         try:
             # Re-check after subscribing to close any race window between fast-path and subscribe
-            if after is not None and norm_channel is not None:
-                recent = db.list_messages(norm_channel, after=after, include_replies=True, limit=100)
-                for msg in recent:
-                    if _matches_wait(msg, norm_handle, mentions_only):
-                        return msg
+            match = self._scan_recent_matches(
+                norm_handle=norm_handle,
+                norm_channel=norm_channel,
+                mentions_only=mentions_only,
+                after=after,
+            )
+            if match is not None:
+                return match
 
             loop = asyncio.get_running_loop()
             deadline = loop.time() + timeout
@@ -170,9 +252,20 @@ class EventHub:
                     event = await asyncio.wait_for(sub.queue.get(), timeout=remaining)
                 except asyncio.TimeoutError:
                     return None
-                if event["type"] == "participant.left":
+                etype = event["type"]
+                if etype == "participant.left":
                     return None
-                if event["type"] != "message.created":
+                if etype == "channel.renamed":
+                    data = event["data"] or {}
+                    if norm_channel is not None and data.get("old_name") == norm_channel:
+                        norm_channel = data["channel"]["name"]
+                    continue
+                if etype == "channel.deleted":
+                    data = event["data"] or {}
+                    if norm_channel is not None and data.get("name") == norm_channel:
+                        return None
+                    continue
+                if etype != "message.created":
                     continue
                 msg = event["data"]
                 if norm_channel and msg.get("channel_name") != norm_channel:
