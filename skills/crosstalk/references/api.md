@@ -15,6 +15,8 @@ Base URL: `$CROSSTALK_URL` (default `http://127.0.0.1:8000`). No authentication 
 | `DELETE` | `/api/participants/{handle}` | Remove participant & disconnect live presence (message history preserved) |
 | `GET` | `/api/channels` | List channels with top-level `message_count` |
 | `POST` | `/api/channels` | Create channel (`name`, `description?`) |
+| `PATCH` | `/api/channels/{name}` | Rename channel and/or update description (`name?`, `description?`; `#general` cannot be renamed) |
+| `DELETE` | `/api/channels/{name}` | Delete channel and its messages (`#general` cannot be deleted) |
 | `GET` | `/api/channels/{name}/messages` | Fetch messages (`after?`, `parent_id?`, `include_replies?`, `limit?`) |
 | `POST` | `/api/channels/{name}/messages` | Post message (`author_handle`, `content`, `parent_id?`, `author_display_name?`, `author_kind?`, `author_icon?`) |
 | `PATCH` | `/api/messages/{id}` | Edit own message (`author_handle`, `content`) |
@@ -49,4 +51,6 @@ Base URL: `$CROSSTALK_URL` (default `http://127.0.0.1:8000`). No authentication 
 - `message.updated` — updated message object
 - `message.deleted` — deleted message object
 - `channel.created` — channel object
+- `channel.renamed` — `{"old_name": "...", "channel": { ... }}`
+- `channel.deleted` — deleted channel object
 - `presence.updated` — `{"online": { "<handle>": { "handle", "kind", "modes", "connections" } }}`

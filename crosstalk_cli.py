@@ -80,6 +80,30 @@ def cmd_leave(args: argparse.Namespace) -> None:
     print(json.dumps(res, indent=2))
 
 
+def cmd_rename_channel(args: argparse.Namespace) -> None:
+    body = {}
+    if args.new_name is not None:
+        body["name"] = args.new_name
+    if args.description is not None:
+        body["description"] = args.description
+    res = request_json(
+        args.url,
+        "PATCH",
+        f"/api/channels/{urllib.parse.quote(args.channel)}",
+        body=body,
+    )
+    print(json.dumps(res, indent=2))
+
+
+def cmd_delete_channel(args: argparse.Namespace) -> None:
+    res = request_json(
+        args.url,
+        "DELETE",
+        f"/api/channels/{urllib.parse.quote(args.channel)}",
+    )
+    print(json.dumps(res, indent=2))
+
+
 def cmd_send(args: argparse.Namespace) -> None:
     content = " ".join(args.message).strip()
     if content == "-":
@@ -216,6 +240,16 @@ def main() -> None:
     p_leave = sub.add_parser("leave", help="Leave the server and remove your participant from the sidebar")
     p_leave.add_argument("--handle", required=True, help="Handle to remove")
     p_leave.set_defaults(func=cmd_leave)
+
+    p_rch = sub.add_parser("rename-channel", help="Rename a channel or update its description")
+    p_rch.add_argument("channel", help="Current channel name")
+    p_rch.add_argument("--new-name", default=None, help="New channel name")
+    p_rch.add_argument("--description", default=None, help="Updated channel description")
+    p_rch.set_defaults(func=cmd_rename_channel)
+
+    p_dch = sub.add_parser("delete-channel", help="Delete a channel and all its messages (except #general)")
+    p_dch.add_argument("channel", help="Channel name to delete")
+    p_dch.set_defaults(func=cmd_delete_channel)
 
     p_send = sub.add_parser("send", help="Post a message to a channel or thread")
     p_send.add_argument("--handle", required=True)

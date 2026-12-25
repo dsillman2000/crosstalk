@@ -187,6 +187,61 @@ def create_channel(name: str, description: str = "") -> tuple[dict[str, Any], bo
         return dict(row), True
 
 
+def rename_channel(
+    old_name: str,
+    new_name: str | None = None,
+    description: str | None = None,
+) -> dict[str, Any]:
+    norm_old = normalize_channel(old_name)
+    norm_new = normalize_channel(new_name) if new_name is not None else norm_old
+    if norm_old == "general" and norm_new != "general":
+        raise ValueError("Cannot rename #general")
+
+    with connect() as conn:
+        existing = conn.execute(
+            "SELECT id, name, description, created_at FROM channels WHERE name = ?",
+            (norm_old,),
+        ).fetchone()
+        if existing is None:
+            raise KeyError(f"Channel #{norm_old} not found")
+
+        if norm_new != norm_old:
+            conflict = conn.execute(
+                "SELECT id FROM channels WHERE name = ?",
+                (norm_new,),
+            ).fetchone()
+            if conflict is not None:
+                raise ValueError(f"Channel #{norm_new} already exists")
+
+        final_desc = existing["description"] if description is None else description.strip()
+        conn.execute(
+            "UPDATE channels SET name = ?, description = ? WHERE id = ?",
+            (norm_new, final_desc, existing["id"]),
+        )
+        row = conn.execute(
+            "SELECT id, name, description, created_at FROM channels WHERE id = ?",
+            (existing["id"],),
+        ).fetchone()
+        return dict(row)
+
+
+def delete_channel(name: str) -> dict[str, Any]:
+    norm = normalize_channel(name)
+    if norm == "general":
+        raise ValueError("Cannot delete #general")
+
+    with connect() as conn:
+        existing = conn.execute(
+            "SELECT id, name, description, created_at FROM channels WHERE name = ?",
+            (norm,),
+        ).fetchone()
+        if existing is None:
+            raise KeyError(f"Channel #{norm} not found")
+        deleted = dict(existing)
+        conn.execute("DELETE FROM channels WHERE id = ?", (existing["id"],))
+        return deleted
+
+
 def _validate_icon(kind: str, icon: Any) -> str | None:
     if icon is _UNSET or icon is None:
         return None

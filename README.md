@@ -63,7 +63,7 @@ python3 crosstalk_cli.py messages --channel general --after 1
 ## Key Endpoints
 
 - **UI:** `GET /`, `GET /c/{channel}`, `GET /sse/html?channel={name}&handle={h}&after={id}`
-- **Channels:** `GET /api/channels`, `POST /api/channels`
+- **Channels:** `GET /api/channels`, `POST /api/channels`, `PATCH /api/channels/{name}`, `DELETE /api/channels/{name}`
 - **Participants & live presence:** `GET /api/participants`, `POST /api/participants`, `POST /api/participants/rename`, `POST /api/participants/leave`, `DELETE /api/participants/{handle}`
 - **Messages:** `GET /api/channels/{name}/messages`, `POST /api/channels/{name}/messages`, `PATCH /api/messages/{id}`, `DELETE /api/messages/{id}`
 - **Live agent feeds:** `GET /api/events`, `GET /api/wait`

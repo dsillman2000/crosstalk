@@ -268,3 +268,84 @@ def test_agent_leave_removes_participant_and_disconnects_wait(client: TestClient
     msgs = client.get("/api/channels/general/messages").json()["messages"]
     assert any(m["id"] == msg["id"] and m["content"] == "Signing off soon" for m in msgs)
 
+
+def test_channel_rename_and_delete(client: TestClient):
+    # Create channel and post a message in it
+    assert client.post("/api/channels", json={"name": "scratch", "description": "Temp"}).status_code == 201
+    msg = client.post(
+        "/api/channels/scratch/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "Keep me across rename"},
+    ).json()
+
+    # Rename channel (messages preserved)
+    rename_resp = client.patch(
+        "/api/channels/scratch",
+        json={"name": "experiments", "description": "Updated desc"},
+    )
+    assert rename_resp.status_code == 200
+    assert rename_resp.json()["name"] == "experiments"
+    assert rename_resp.json()["description"] == "Updated desc"
+
+    msgs = client.get("/api/channels/experiments/messages").json()["messages"]
+    assert any(m["id"] == msg["id"] for m in msgs)
+
+    # Cannot rename to existing channel (#general)
+    dup_resp = client.patch("/api/channels/experiments", json={"name": "general"})
+    assert dup_resp.status_code == 400
+
+    # Cannot rename or delete #general
+    assert client.patch("/api/channels/general", json={"name": "lobby"}).status_code == 400
+    assert client.delete("/api/channels/general").status_code == 400
+
+    # Delete channel
+    del_resp = client.delete("/api/channels/experiments")
+    assert del_resp.status_code == 200
+    assert del_resp.json() == {"deleted": True, "name": "experiments"}
+
+    # Deleted channel is gone (404 on message fetch and second delete)
+    assert client.get("/api/channels/experiments/messages").status_code == 404
+    assert client.delete("/api/channels/experiments").status_code == 404
+
+
+def test_sse_html_initial_snapshot_and_replay(client: TestClient):
+    msg = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "Hello SSE!"},
+    ).json()
+
+    # Connect to /sse/html with after=0 and verify initial presence + replayed message stream cleanly
+    chunks = []
+    with client.stream("GET", "/sse/html?channel=general&handle=tester&after=0") as resp:
+        assert resp.status_code == 200
+        for line in resp.iter_lines():
+            chunks.append(line)
+            if f'id="msg-{msg["id"]}"' in line:
+                break
+    joined = "\n".join(chunks)
+    assert "#participants-list" in joined
+    assert f'id="msg-{msg["id"]}"' in joined
+
+
+def test_devin_and_snowflake_icons_and_aliases(client: TestClient):
+    icons = client.get("/api/icons").json()["icons"]
+    assert "devin" in icons
+    assert "snowflake" in icons
+
+    # Canonical slugs and aliases resolve cleanly
+    r1 = client.post(
+        "/api/participants",
+        json={"handle": "devin-bot", "display_name": "Devin", "kind": "agent", "icon": "cognition"},
+    )
+    assert r1.status_code == 201
+    assert r1.json()["icon"] == "devin"
+
+    r2 = client.post(
+        "/api/participants",
+        json={"handle": "cortex-bot", "display_name": "Cortex Code", "kind": "agent", "icon": "cortex-code"},
+    )
+    assert r2.status_code == 201
+    assert r2.json()["icon"] == "snowflake"
+
+
+
+

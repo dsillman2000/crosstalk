@@ -3,8 +3,29 @@
    class="channel-item {% if ch.name == active_channel_name %}active{% endif %}">
   <span class="channel-hash">#</span>
   <span class="channel-name">{{ ch.name }}</span>
-  {% if ch.message_count %}
-  <span class="channel-count">{{ ch.message_count }}</span>
-  {% endif %}
+  <span class="channel-meta">
+    {% if ch.message_count %}
+    <span class="channel-count">{{ ch.message_count }}</span>
+    {% endif %}
+    {% if ch.name != 'general' %}
+    <span class="channel-actions">
+      <button type="button"
+              class="channel-action-btn"
+              title="Rename #{{ ch.name }}"
+              aria-label="Rename #{{ ch.name }}"
+              onclick="renameChannel(event, '{{ ch.name }}')">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 20h9"></path>
+          <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z"></path>
+        </svg>
+      </button>
+      <button type="button"
+              class="channel-action-btn channel-action-danger"
+              title="Delete #{{ ch.name }}"
+              aria-label="Delete #{{ ch.name }}"
+              onclick="deleteChannel(event, '{{ ch.name }}')">&times;</button>
+    </span>
+    {% endif %}
+  </span>
 </a>
 {% endfor %}

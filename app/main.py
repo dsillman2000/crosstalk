@@ -127,6 +127,11 @@ class ChannelIn(BaseModel):
     description: str = ""
 
 
+class ChannelUpdateIn(BaseModel):
+    name: str | None = None
+    description: str | None = None
+
+
 class MessageIn(BaseModel):
     author_handle: str
     content: str
@@ -382,6 +387,7 @@ async def sse_html(
     sub = hub.subscribe(handle=norm_handle, kind="human", mode="ui", channel=norm_channel)
 
     async def event_stream():
+        nonlocal norm_channel
         try:
             # Push initial presence snapshot immediately upon connecting
             initial_presence = render_template_str(
@@ -471,6 +477,24 @@ async def sse_html(
                         {"channels": db.list_channels(), "active_channel_name": norm_channel},
                     )
                     yield sse_frame(wrap_hx_partial("#channels-list", "innerHTML", c_html))
+
+                elif etype == "channel.renamed":
+                    if data.get("old_name") == norm_channel:
+                        norm_channel = data["channel"]["name"]
+                    c_html = render_template_str(
+                        "partials/channels.html",
+                        {"channels": db.list_channels(), "active_channel_name": norm_channel},
+                    )
+                    yield sse_frame(wrap_hx_partial("#channels-list", "innerHTML", c_html))
+                    yield sse_frame(json.dumps(data), event="channel.renamed")
+
+                elif etype == "channel.deleted":
+                    c_html = render_template_str(
+                        "partials/channels.html",
+                        {"channels": db.list_channels(), "active_channel_name": norm_channel},
+                    )
+                    yield sse_frame(wrap_hx_partial("#channels-list", "innerHTML", c_html))
+                    yield sse_frame(json.dumps(data), event="channel.deleted")
         finally:
             hub.unsubscribe(sub)
 
@@ -575,6 +599,33 @@ async def api_create_channel(body: ChannelIn):
     return JSONResponse(content=channel, status_code=201 if created else 200)
 
 
+@app.patch("/api/channels/{channel_name}")
+async def api_update_channel(channel_name: str, body: ChannelUpdateIn):
+    if body.name is None and body.description is None:
+        raise HTTPException(status_code=400, detail="Provide name and/or description to update")
+    try:
+        old_norm = db.normalize_channel(channel_name)
+        updated = db.rename_channel(old_norm, new_name=body.name, description=body.description)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    hub.publish("channel.renamed", {"old_name": old_norm, "channel": updated}, channel=None)
+    return updated
+
+
+@app.delete("/api/channels/{channel_name}")
+async def api_delete_channel(channel_name: str):
+    try:
+        deleted = db.delete_channel(channel_name)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    hub.publish("channel.deleted", deleted, channel=None)
+    return {"deleted": True, "name": deleted["name"]}
+
+
 @app.get("/api/channels/{channel_name}/messages")
 async def api_list_messages(
     channel_name: str,
@@ -674,6 +725,7 @@ async def api_events(
     sub = hub.subscribe(handle=norm_handle, kind=kind, mode="sse", channel=norm_channel)
 
     async def event_stream():
+        nonlocal norm_channel
         try:
             # Replay missed messages if `after` cursor was given
             if after is not None and norm_channel is not None:

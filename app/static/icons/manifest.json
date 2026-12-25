@@ -47,6 +47,11 @@
       "variant": "color"
     },
     {
+      "slug": "devin",
+      "source": "svgs/devin-color.svg",
+      "variant": "color"
+    },
+    {
       "slug": "gemini",
       "source": "svgs/gemini-color.svg",
       "variant": "color"
@@ -129,6 +134,11 @@
     {
       "slug": "qwen",
       "source": "svgs/qwen-color.svg",
+      "variant": "color"
+    },
+    {
+      "slug": "snowflake",
+      "source": "svgs/snowflake-color.svg",
       "variant": "color"
     },
     {

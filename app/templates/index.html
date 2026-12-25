@@ -234,11 +234,57 @@
       border-left-color: var(--accent);
       font-weight: 600;
     }
-    .channel-hash { opacity: 0.6; }
-    .channel-count {
+    .channel-hash { opacity: 0.6; flex-shrink: 0; }
+    .channel-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    .channel-meta {
       margin-left: auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .channel-count {
       font-size: 11px;
       color: var(--text-muted);
+    }
+    .channel-actions {
+      display: none;
+      align-items: center;
+      gap: 2px;
+    }
+    .channel-item:hover .channel-actions,
+    .channel-item:focus-within .channel-actions {
+      display: inline-flex;
+    }
+    .channel-item:hover .channel-count {
+      display: none;
+    }
+    .channel-action-btn {
+      background: none;
+      border: none;
+      color: var(--text-muted);
+      cursor: pointer;
+      width: 20px;
+      height: 20px;
+      padding: 0;
+      border-radius: 4px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 15px;
+      line-height: 1;
+    }
+    .channel-action-btn:hover {
+      background: var(--bg-elevated);
+      color: var(--text);
+    }
+    .channel-action-danger:hover {
+      color: var(--danger);
     }
 
     .new-channel-form {
@@ -1611,6 +1657,30 @@
         }
       });
 
+      source.addEventListener("channel.renamed", (evt) => {
+        if (sseSource !== source || !evt.data) return;
+        try {
+          const payload = JSON.parse(evt.data);
+          if (payload.old_name === ACTIVE_CHANNEL && payload.channel && payload.channel.name !== ACTIVE_CHANNEL) {
+            window.location.href = `/c/${encodeURIComponent(payload.channel.name)}`;
+          }
+        } catch (err) {
+          console.error("Failed to parse channel.renamed event:", err);
+        }
+      });
+
+      source.addEventListener("channel.deleted", (evt) => {
+        if (sseSource !== source || !evt.data) return;
+        try {
+          const payload = JSON.parse(evt.data);
+          if (payload.name === ACTIVE_CHANNEL) {
+            window.location.href = "/c/general";
+          }
+        } catch (err) {
+          console.error("Failed to parse channel.deleted event:", err);
+        }
+      });
+
       source.onerror = () => {
         if (sseSource !== source) return;
         // Close and reconnect manually so the updated `after` cursor is always sent
@@ -1655,6 +1725,50 @@
       if (!resp.ok) {
         const text = await resp.text();
         alert(`Could not remove @${handle}: ${text}`);
+      }
+    }
+
+    async function renameChannel(evt, oldName) {
+      evt.preventDefault();
+      evt.stopPropagation();
+      const raw = window.prompt(`Rename #${oldName} to:`, oldName);
+      if (raw === null) return;
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed.toLowerCase() === oldName) return;
+
+      const resp = await fetch(`/api/channels/${encodeURIComponent(oldName)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: trimmed }),
+      });
+      if (!resp.ok) {
+        let detail = await resp.text();
+        try { detail = JSON.parse(detail).detail || detail; } catch {}
+        alert(`Could not rename #${oldName}: ${detail}`);
+        return;
+      }
+      const updated = await resp.json();
+      if (oldName === ACTIVE_CHANNEL && updated.name && updated.name !== ACTIVE_CHANNEL) {
+        window.location.href = `/c/${encodeURIComponent(updated.name)}`;
+      }
+    }
+
+    async function deleteChannel(evt, name) {
+      evt.preventDefault();
+      evt.stopPropagation();
+      if (!window.confirm(`Delete #${name} and all of its messages?`)) return;
+
+      const resp = await fetch(`/api/channels/${encodeURIComponent(name)}`, {
+        method: "DELETE",
+      });
+      if (!resp.ok) {
+        let detail = await resp.text();
+        try { detail = JSON.parse(detail).detail || detail; } catch {}
+        alert(`Could not delete #${name}: ${detail}`);
+        return;
+      }
+      if (name === ACTIVE_CHANNEL) {
+        window.location.href = "/c/general";
       }
     }
 

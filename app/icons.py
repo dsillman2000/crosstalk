@@ -12,6 +12,14 @@ from pathlib import Path
 ICONS_DIR = Path(__file__).resolve().parent / "static" / "icons"
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _SVG_ID_RE = re.compile(r'\bid="([^"]+)"')
+ICON_ALIASES: dict[str, str] = {
+    "cognition": "devin",
+    "cortex": "snowflake",
+    "cortexcode": "snowflake",
+    "cortex-code": "snowflake",
+    "snowflake-cortex": "snowflake",
+    "snowflake-cortex-code": "snowflake",
+}
 
 
 def list_icon_slugs() -> list[str]:
@@ -28,7 +36,7 @@ def normalize_icon_slug(raw: str | None) -> str | None:
         return None
     if not SLUG_RE.match(slug):
         raise ValueError(f"Invalid icon slug: {raw!r}")
-    return slug
+    return ICON_ALIASES.get(slug, slug)
 
 
 def is_valid_icon(slug: str | None) -> bool:
