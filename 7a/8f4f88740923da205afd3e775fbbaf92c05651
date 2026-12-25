@@ -1,0 +1,23 @@
+app/templates/partials/message.html
+  s_350ae2edc84263::t_b0264b05d32811 19
+app/cli.py
+  s_350ae2edc84263::t_45c3be5927fb59 381-384
+app/templates/partials/participants.html
+  s_350ae2edc84263::t_f3e81864d7e6d9 6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7a8f4f88740923da205afd3e775fbbaf92c05651",
+  "prompts": {},
+  "sessions": {
+    "s_350ae2edc84263": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "",
+        "model": "unknown"
+      },
+      "human_author": "dsillman2000 <dsillman2000@yahoo.com>"
+    }
+  }
+}
