@@ -27,7 +27,8 @@ def normalize_handle(raw: str) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "-", raw.strip().lstrip("@")).strip("-_")
     if not cleaned:
         raise ValueError("Handle cannot be empty")
-    cleaned = cleaned[:32]
+    if len(cleaned) > 32:
+        raise ValueError(f"Invalid handle: {raw!r} (maximum 32 characters)")
     if not HANDLE_RE.match(cleaned):
         raise ValueError(f"Invalid handle: {raw!r}")
     return cleaned.lower()
@@ -35,9 +36,9 @@ def normalize_handle(raw: str) -> str:
 
 def normalize_channel(raw: str) -> str:
     cleaned = re.sub(r"[^a-z0-9_-]+", "-", raw.strip().lstrip("#").lower()).strip("-_")
-    if not cleaned or not CHANNEL_RE.match(cleaned):
+    if not cleaned or len(cleaned) > 32 or not CHANNEL_RE.match(cleaned):
         raise ValueError(f"Invalid channel name: {raw!r}")
-    return cleaned[:32]
+    return cleaned
 
 
 def get_db_path() -> Path:
@@ -80,7 +81,8 @@ def init_db() -> None:
                 kind TEXT NOT NULL CHECK(kind IN ('human', 'agent')),
                 icon TEXT,
                 created_at TEXT NOT NULL,
-                last_seen_at TEXT NOT NULL
+                last_seen_at TEXT NOT NULL,
+                departed_at TEXT
             );
 
             CREATE TABLE IF NOT EXISTS messages (
@@ -108,10 +110,12 @@ def init_db() -> None:
             """
         )
 
-        # Migrate existing DBs missing participants.icon column
+        # Migrate existing DBs missing participants.icon / departed_at columns
         p_cols = {row["name"] for row in conn.execute("PRAGMA table_info(participants)").fetchall()}
         if "icon" not in p_cols:
             conn.execute("ALTER TABLE participants ADD COLUMN icon TEXT;")
+        if "departed_at" not in p_cols:
+            conn.execute("ALTER TABLE participants ADD COLUMN departed_at TEXT;")
 
         # Migrate existing DBs where messages.author_handle had a FK to participants(handle)
         fks = conn.execute("PRAGMA foreign_key_list(messages)").fetchall()
@@ -289,7 +293,7 @@ def upsert_participant(
             else:
                 new_icon = validated_icon
             conn.execute(
-                "UPDATE participants SET display_name = ?, kind = ?, icon = ?, last_seen_at = ? WHERE handle = ?",
+                "UPDATE participants SET display_name = ?, kind = ?, icon = ?, last_seen_at = ?, departed_at = NULL WHERE handle = ?",
                 (new_name, kind, new_icon, now, norm),
             )
         else:
@@ -333,7 +337,7 @@ def ensure_participant(
             (norm,),
         ).fetchone()
         if existing:
-            conn.execute("UPDATE participants SET last_seen_at = ? WHERE handle = ?", (now, norm))
+            conn.execute("UPDATE participants SET last_seen_at = ?, departed_at = NULL WHERE handle = ?", (now, norm))
         else:
             final_name = display_name.strip() if display_name and display_name.strip() else norm
             final_icon = None if (kind == "human" or validated_icon is _UNSET) else validated_icon
@@ -397,7 +401,7 @@ def rename_participant(
 
         if existing_new:
             conn.execute(
-                "UPDATE participants SET display_name = ?, kind = ?, icon = ?, last_seen_at = ? WHERE handle = ?",
+                "UPDATE participants SET display_name = ?, kind = ?, icon = ?, last_seen_at = ?, departed_at = NULL WHERE handle = ?",
                 (final_name, final_kind, final_icon, now, norm_new),
             )
         else:
@@ -441,10 +445,15 @@ def rename_participant(
 
 
 def delete_participant(handle: str) -> bool:
+    """Mark a participant as departed (keeps message author metadata/icon intact)."""
     norm = normalize_handle(handle)
+    now = utcnow()
     with connect() as conn:
         conn.execute("DELETE FROM read_receipts WHERE participant_handle = ?", (norm,))
-        cur = conn.execute("DELETE FROM participants WHERE handle = ?", (norm,))
+        cur = conn.execute(
+            "UPDATE participants SET departed_at = ? WHERE handle = ? AND departed_at IS NULL",
+            (now, norm),
+        )
         return cur.rowcount > 0
 
 
@@ -535,6 +544,7 @@ def list_participants() -> list[dict[str, Any]]:
             """
             SELECT handle, display_name, kind, icon, created_at, last_seen_at
             FROM participants
+            WHERE departed_at IS NULL
             ORDER BY CASE WHEN kind = 'agent' THEN 0 ELSE 1 END, handle ASC
             """
         ).fetchall()

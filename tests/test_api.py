@@ -814,6 +814,73 @@ def test_queue_policy_skips_presence_for_waiters_and_protects_priority_events(cl
         hub.unsubscribe(sub3)
 
 
+def test_agent_history_keeps_profile_after_leave_and_rejoin(client: TestClient):
+    client.post(
+        "/api/participants",
+        json={"handle": "tempbot", "display_name": "Temp Bot", "kind": "agent", "icon": "claude"},
+    )
+    msg = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "tempbot", "author_kind": "agent", "content": "Signing off soon"},
+    ).json()
+
+    leave = client.post("/api/participants/leave", json={"handle": "tempbot"})
+    assert leave.status_code == 200
+    assert leave.json()["deleted"] is True
+    assert leave.json()["disconnected"] >= 0
+    handles = [p["handle"] for p in client.get("/api/participants").json()["participants"]]
+    assert "tempbot" not in handles
+
+    # Historical message keeps the agent badge, display name, and icon after leaving
+    row = next(
+        m for m in client.get("/api/channels/general/messages").json()["messages"] if m["id"] == msg["id"]
+    )
+    assert (row["author_kind"], row["author_display_name"], row["author_icon"]) == (
+        "agent",
+        "Temp Bot",
+        "claude",
+    )
+    # Leaving again does not report another deletion
+    assert client.post("/api/participants/leave", json={"handle": "tempbot"}).json()["deleted"] is False
+
+    # Re-registering revives the same handle
+    r = client.post(
+        "/api/participants",
+        json={"handle": "tempbot", "display_name": "Temp Bot", "kind": "agent", "icon": "claude"},
+    )
+    assert r.status_code == 201
+    handles = [p["handle"] for p in client.get("/api/participants").json()["participants"]]
+    assert "tempbot" in handles
+
+
+def test_render_math_placeholder_and_mention_code_detection():
+    from app.render import extract_mentions, render_markdown
+
+    out = render_markdown("CROSSTALKMATHTOKEN0END and $x$")
+    assert "CROSSTALKMATHTOKEN0END" in out
+    assert "$x$" in out
+
+    text = (
+        "hi @real-bot\n\n"
+        "```\n@fence-bot\n```\n\n"
+        "    @indent-bot\n\n"
+        "`@inline-bot` **@bold-bot**\n"
+    )
+    got = extract_mentions(text)
+    assert "real-bot" in got
+    assert "bold-bot" in got
+    assert "fence-bot" not in got
+    assert "indent-bot" not in got
+    assert "inline-bot" not in got
+
+
+def test_overlong_handles_and_channels_are_rejected(client: TestClient):
+    assert client.post("/api/channels", json={"name": "a" * 33}).status_code == 400
+    assert client.post("/api/participants", json={"handle": "a" * 33, "kind": "agent"}).status_code == 400
+    assert client.post("/api/channels", json={"name": "b" * 32}).status_code == 201
+    assert client.post("/api/participants", json={"handle": "c" * 32, "kind": "agent"}).status_code == 201
+
+
 
 
 
