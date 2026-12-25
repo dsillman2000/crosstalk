@@ -1,0 +1,38 @@
+README.md
+  h_4cc74772b10fd4 66
+app/db.py
+  h_4cc74772b10fd4 190-244
+app/icons.py
+  h_4cc74772b10fd4 15-22,39
+app/main.py
+  h_4cc74772b10fd4 130-134,390,480-497,602-628,728
+app/static/icons/devin.svg
+  h_4cc74772b10fd4 1
+app/static/icons/manifest.json
+  h_4cc74772b10fd4 49-53,139-143
+app/static/icons/snowflake.svg
+  h_4cc74772b10fd4 1
+app/templates/index.html
+  h_4cc74772b10fd4 237-244,246-251,255-288,1660-1683,1731-1774
+app/templates/partials/channels.html
+  h_4cc74772b10fd4 6-29
+crosstalk_cli.py
+  h_4cc74772b10fd4 83-106,244-253
+scripts/sync_icons.py
+  h_4cc74772b10fd4 38,56
+skills/crosstalk/references/api.md
+  h_4cc74772b10fd4 18-19,54-55
+tests/test_api.py
+  h_4cc74772b10fd4 271-351
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4e40eafcc7da38e0a46c00af929fb9ccece79de0",
+  "prompts": {},
+  "humans": {
+    "h_4cc74772b10fd4": {
+      "author": "dsillman2000 <dsillman2000@yahoo.com>"
+    }
+  }
+}
