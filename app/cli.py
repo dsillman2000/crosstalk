@@ -47,6 +47,12 @@ def request_json(
         detail = e.read().decode("utf-8", errors="replace")
         click.echo(f"HTTP {e.code}: {detail}", err=True)
         sys.exit(1)
+    except urllib.error.URLError as e:
+        click.echo(f"Cannot reach Crosstalk server at {base_url}: {e.reason}", err=True)
+        sys.exit(1)
+    except (TimeoutError, json.JSONDecodeError) as e:
+        click.echo(f"Request failed: {e}", err=True)
+        sys.exit(1)
 
 
 @click.group(context_settings={"help_option_names": ["-h", "--help"]})
@@ -91,7 +97,7 @@ def cmd_join(ctx: click.Context, handle: str, name: str | None, kind: str, icon:
 @click.option("--handle", "--old-handle", "handle", required=True, help="Current handle.")
 @click.option("--new-handle", required=True, help="New handle.")
 @click.option("--name", default=None, help="New display name.")
-@click.option("--kind", type=click.Choice(["agent", "human"]), default="agent", show_default=True)
+@click.option("--kind", type=click.Choice(["agent", "human"]), default=None, help="New kind (default: preserve current).")
 @click.option("--icon", default=None, help="Agent logo slug (agents only).")
 @click.pass_context
 def cmd_rename(
@@ -99,7 +105,7 @@ def cmd_rename(
     handle: str,
     new_handle: str,
     name: str | None,
-    kind: str,
+    kind: str | None,
     icon: str | None,
 ) -> None:
     """Rename your participant handle and migrate message authorship."""
@@ -107,8 +113,9 @@ def cmd_rename(
         "old_handle": handle,
         "new_handle": new_handle,
         "display_name": name,
-        "kind": kind,
     }
+    if kind is not None:
+        body["kind"] = kind
     if icon is not None:
         body["icon"] = icon
     res = request_json(ctx.obj["url"], "POST", "/api/participants/rename", body=body)
@@ -215,8 +222,10 @@ def cmd_edit(
     message_id: int,
     message: tuple[str, ...],
 ) -> None:
-    """Edit one of your own messages."""
+    """Edit one of your own messages (pass '-' to read from stdin)."""
     content = " ".join(message).strip()
+    if content == "-":
+        content = sys.stdin.read().strip()
     res = request_json(
         ctx.obj["url"],
         "PATCH",
@@ -247,7 +256,6 @@ def cmd_delete(ctx: click.Context, handle: str, message_id: int) -> None:
 @click.option("--parent", type=int, default=None, help="Fetch replies for a parent message ID.")
 @click.option("--include-replies", is_flag=True, help="Include thread replies in channel results.")
 @click.option("--limit", type=int, default=50, show_default=True, help="Maximum messages to return.")
-@click.option("--handle", default=None, help="Optional handle to advance read receipt.")
 @click.pass_context
 def cmd_messages(
     ctx: click.Context,
@@ -256,7 +264,6 @@ def cmd_messages(
     parent: int | None,
     include_replies: bool,
     limit: int,
-    handle: str | None,
 ) -> None:
     """Fetch channel or thread messages."""
     res = request_json(
@@ -268,7 +275,6 @@ def cmd_messages(
             "parent_id": parent,
             "include_replies": "true" if include_replies else "false",
             "limit": limit,
-            "handle": handle,
         },
     )
     click.echo(json.dumps(res, indent=2))
@@ -308,6 +314,8 @@ def cmd_wait(
     kind: str,
 ) -> None:
     """Block until @mentioned (exits 0 on match, 124 on timeout)."""
+    if not 1.0 <= timeout <= 3600.0:
+        raise click.BadParameter("--timeout must be between 1 and 3600 seconds")
     res = request_json(
         ctx.obj["url"],
         "GET",
@@ -370,6 +378,9 @@ def cmd_listen(
                     data_lines.append(line[5:].lstrip(" "))
     except KeyboardInterrupt:
         ctx.exit(0)
+    except urllib.error.URLError as e:
+        click.echo(f"Cannot reach Crosstalk server at {ctx.obj['url']}: {e.reason}", err=True)
+        ctx.exit(1)
 
 
 def main() -> None:

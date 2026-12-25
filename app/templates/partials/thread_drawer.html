@@ -24,7 +24,7 @@
           <line x1="3" y1="21" x2="10" y2="14"></line>
         </svg>
       </button>
-      <button type="button" class="btn-icon" onclick="closeThread()" title="Close thread">&times;</button>
+      <button type="button" class="btn-icon" onclick="closeThread()" title="Close thread" aria-label="Close thread">&times;</button>
     </div>
   </header>
 
@@ -32,12 +32,15 @@
     <div class="thread-parent">
       {% set msg = parent %}
       {% set in_thread = True %}
+      {% set dom_prefix = "thread-msg-" %}
       {% include "partials/message.html" %}
+      {% set dom_prefix = "msg-" %}
     </div>
     <div class="thread-divider">Replies</div>
     <div id="thread-replies-{{ parent.id }}" class="thread-replies">
       {% for msg in replies %}
         {% set in_thread = True %}
+        {% set dom_prefix = "msg-" %}
         {% include "partials/message.html" %}
       {% endfor %}
     </div>
@@ -45,8 +48,7 @@
 
   <form class="composer thread-composer"
         hx-post="/ui/messages"
-        hx-swap="none"
-        onsubmit="setTimeout(() => this.querySelector('textarea').value = '', 0)">
+        hx-swap="none">
     <input type="hidden" name="channel_name" value="{{ channel_name }}">
     <input type="hidden" name="parent_id" value="{{ parent.id }}">
     <input type="hidden" name="author_handle" class="identity-handle-input" value="human">
@@ -58,6 +60,7 @@
               onkeydown="handleComposerKey(event)"></textarea>
     <div class="composer-footer">
       <span class="muted small">Markdown, LaTeX, @mentions</span>
+      <span class="composer-error" hidden></span>
       <button type="submit" class="btn-primary btn-sm">Reply</button>
     </div>
   </form>

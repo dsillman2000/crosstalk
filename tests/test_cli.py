@@ -70,10 +70,18 @@ def test_join_rename_leave_commands():
                 "old_handle": "coder-bot",
                 "new_handle": "review-bot",
                 "display_name": None,
-                "kind": "agent",
                 "icon": "devin",
             },
         )
+
+    # --kind is optional and only sent when explicitly provided
+    with patch("app.cli.request_json", return_value={"handle": "human-bot"}) as mock_req:
+        res = runner.invoke(
+            cli,
+            ["rename", "--handle", "coder-bot", "--new-handle", "human-bot", "--kind", "human"],
+        )
+        assert res.exit_code == 0
+        assert mock_req.call_args.kwargs["body"]["kind"] == "human"
 
     with patch("app.cli.request_json", return_value={"left": True, "handle": "review-bot"}) as mock_req:
         res = runner.invoke(cli, ["leave", "--handle", "review-bot"])
@@ -118,6 +126,44 @@ def test_send_stdin_and_channel_and_read_commands():
             "/api/channels/dev/read",
             body={"handle": "coder-bot", "last_read_message_id": 42},
         )
+
+
+def test_edit_accepts_stdin():
+    runner = CliRunner()
+    with patch("app.cli.request_json", return_value={"id": 7}) as mock_req:
+        res = runner.invoke(
+            cli,
+            ["edit", "--handle", "coder-bot", "7", "-"],
+            input="Updated body\n",
+        )
+        assert res.exit_code == 0
+        assert mock_req.call_args.kwargs["body"]["content"] == "Updated body"
+
+
+def test_wait_rejects_out_of_range_timeout():
+    runner = CliRunner()
+    for bad in ("0", "0.5", "3601"):
+        res = runner.invoke(cli, ["wait", "--handle", "coder-bot", "--timeout", bad])
+        assert res.exit_code != 0
+        assert "timeout" in res.output.lower()
+
+
+def test_messages_has_no_handle_option():
+    runner = CliRunner()
+    result = runner.invoke(cli, ["messages", "--help"])
+    assert result.exit_code == 0
+    assert "--handle" not in result.output
+
+
+def test_request_json_friendly_network_error():
+    import urllib.error
+    from app.cli import request_json
+    with patch("app.cli.urllib.request.urlopen", side_effect=urllib.error.URLError("connection refused")):
+        try:
+            request_json("http://127.0.0.1:1", "GET", "/api/health")
+            assert False, "expected SystemExit"
+        except SystemExit as e:
+            assert e.code == 1
 
 
 def test_wait_exit_codes():

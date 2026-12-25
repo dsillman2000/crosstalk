@@ -794,6 +794,10 @@
       margin-top: 8px;
       gap: 8px;
     }
+    .composer-error {
+      color: var(--danger);
+      font-size: 12px;
+    }
 
     /* Buttons */
     .btn-primary, .btn-secondary {
@@ -1225,7 +1229,7 @@
       </header>
 
       <div id="messages-scroll" class="messages-scroll">
-        <div id="messages-list" class="messages-list">
+        <div id="messages-list" class="messages-list" aria-live="polite">
           {% for msg in messages %}
             {% set in_thread = False %}
             {% include "partials/message.html" %}
@@ -1236,8 +1240,7 @@
       <form id="main-composer"
             class="composer"
             hx-post="/ui/messages"
-            hx-swap="none"
-            onsubmit="setTimeout(() => this.querySelector('textarea').value = '', 0)">
+            hx-swap="none">
         <input type="hidden" name="channel_name" value="{{ active_channel.name }}">
         <input type="hidden" name="author_handle" class="identity-handle-input" value="human">
         <input type="hidden" name="author_display_name" class="identity-name-input" value="Human">
@@ -1249,6 +1252,7 @@
                   onkeydown="handleComposerKey(event)"></textarea>
         <div class="composer-footer">
           <span class="muted small">Tip: click any participant to insert @mention</span>
+          <span class="composer-error" hidden></span>
           <button type="submit" class="btn-primary">Send</button>
         </div>
       </form>
@@ -1371,6 +1375,46 @@
     let sseReconnectTimer = null;
     let sseReconnectDelay = 1000;
 
+    // Read receipts: only top-level messages that actually enter the viewport count.
+    // Thread replies and off-screen messages must not advance the high-water mark.
+    let maxSeenTopLevelId = 0;
+    const observedReceiptCards = new WeakSet();
+    const receiptObserver = ("IntersectionObserver" in window)
+      ? new IntersectionObserver((entries) => {
+          let advanced = false;
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            const card = entry.target;
+            // Only cards in the main timeline count — drawer copies live outside #messages-list.
+            if (!card.closest("#messages-list")) continue;
+            const id = parseInt(card.dataset.msgId, 10);
+            if (!Number.isNaN(id) && id > maxSeenTopLevelId) {
+              maxSeenTopLevelId = id;
+              advanced = true;
+            }
+          }
+          if (advanced) scheduleSendReadReceipt();
+        }, { threshold: 0.4 })
+      : null;
+
+    function observeReceiptCards(root) {
+      const scope = root && typeof root.querySelectorAll === "function" ? root : document;
+      const cards = scope.querySelectorAll("#messages-list > .message-card[data-msg-id]");
+      if (!receiptObserver) {
+        for (const card of cards) {
+          const id = parseInt(card.dataset.msgId, 10);
+          if (!Number.isNaN(id) && id > maxSeenTopLevelId) maxSeenTopLevelId = id;
+        }
+        return;
+      }
+      for (const card of cards) {
+        if (!observedReceiptCards.has(card)) {
+          observedReceiptCards.add(card);
+          receiptObserver.observe(card);
+        }
+      }
+    }
+
     function setSSEStatus(label, connected) {
       const pill = document.getElementById("sse-status");
       if (!pill) return;
@@ -1397,7 +1441,10 @@
         if (!target) continue;
 
         if (swap === "delete") {
+          const wasThreadRoot = target.id && target.id.indexOf("thread-msg-") === 0;
           target.remove();
+          // The drawer's parent card is gone — its replies are unreachable, so close it.
+          if (wasThreadRoot) closeThread();
           continue;
         }
 
@@ -1445,6 +1492,7 @@
           }
         }
       }
+      observeReceiptCards(document.getElementById("messages-list"));
     }
 
     function disconnectSSE() {
@@ -1568,12 +1616,12 @@
 
     function scheduleSendReadReceipt() {
       if (document.hidden || !document.hasFocus()) return;
-      if (lastMessageId <= 0 || lastMessageId <= lastSentReadId) return;
+      if (maxSeenTopLevelId <= 0 || maxSeenTopLevelId <= lastSentReadId) return;
       if (readReceiptTimer) return;
       readReceiptTimer = setTimeout(async () => {
         readReceiptTimer = null;
         if (document.hidden || !document.hasFocus()) return;
-        const targetId = lastMessageId;
+        const targetId = maxSeenTopLevelId;
         if (targetId <= 0 || targetId <= lastSentReadId) return;
         const { handle } = getIdentity();
         lastSentReadId = targetId;
@@ -1705,6 +1753,8 @@
 
     function maybeNotifyMessage(msg) {
       if (!msg || typeof msg.id === "undefined") return;
+      // Replayed backlog from an SSE reconnect is old news — never notify for it.
+      if (msg.replayed) return;
       if (notifiedMessageIds.has(msg.id)) return;
       if (!("Notification" in window) || Notification.permission !== "granted") return;
 
@@ -1723,6 +1773,10 @@
       }
 
       notifiedMessageIds.add(msg.id);
+      // Bound the dedupe set so long sessions don't grow it forever.
+      if (notifiedMessageIds.size > 500) {
+        notifiedMessageIds.delete(notifiedMessageIds.values().next().value);
+      }
       const author = msg.author_display_name || msg.author_handle;
       const action = msg.parent_id ? "replied in" : "in";
       const title = `${author} ${action} #${channel}`;
@@ -1832,6 +1886,20 @@
       const handle = slugifyHandle(raw);
       localStorage.setItem("crosstalk_display_name", raw);
       localStorage.setItem("crosstalk_handle", handle);
+      // Migrate per-channel notification prefs from the old handle so a rename
+      // (the normal first-run flow) doesn't silently reset them to mute.
+      const oldPrefix = `crosstalk_notif:${prev.handle}:`;
+      const newPrefix = `crosstalk_notif:${handle}:`;
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith(oldPrefix)) {
+          const migrated = newPrefix + key.slice(oldPrefix.length);
+          if (localStorage.getItem(migrated) === null) {
+            localStorage.setItem(migrated, localStorage.getItem(key));
+          }
+          localStorage.removeItem(key);
+        }
+      }
       syncIdentityDOM();
       renderReadReceipts();
 
@@ -1920,6 +1988,8 @@
     }
 
     function handleComposerKey(evt) {
+      // Don't hijack Enter while an IME composition (e.g. CJK input) is in flight.
+      if (evt.isComposing) return;
       if (evt.key === "Enter" && !evt.shiftKey) {
         evt.preventDefault();
         const form = evt.target.closest("form");
@@ -2389,6 +2459,15 @@
       el.scrollTop = el.scrollHeight;
     }
 
+    function isNearBottom(el, threshold = 80) {
+      if (!el) return true;
+      return el.scrollHeight - el.scrollTop - el.clientHeight <= threshold;
+    }
+
+    // Tracks whether the user is parked at the bottom of each scroller so new
+    // content never yanks them away while they're reading history.
+    const atBottom = { messages: true, thread: true };
+
     document.addEventListener("DOMContentLoaded", () => {
       applyTheme();
       applyFontSize(localStorage.getItem("crosstalk_font_size") || 14);
@@ -2398,12 +2477,17 @@
       connectSSE();
       enhanceContent(document);
       renderReadReceipts();
+      observeReceiptCards(document);
       scheduleSendReadReceipt();
       scrollToBottom(document.getElementById("messages-scroll"));
+      atBottom.messages = isNearBottom(document.getElementById("messages-scroll"));
 
       // Belt-and-suspenders observers so KaTeX, highlight.js, ownership, and scroll always fire on SSE swaps
       const msgList = document.getElementById("messages-list");
       const msgScroll = document.getElementById("messages-scroll");
+      msgScroll.addEventListener("scroll", () => {
+        atBottom.messages = isNearBottom(msgScroll);
+      }, { passive: true });
       const hasContentMutation = (mutations) =>
         mutations.some((m) =>
           [...m.addedNodes, ...m.removedNodes].some(
@@ -2417,7 +2501,8 @@
         try {
           enhanceContent(msgList);
           renderReadReceiptsInContainer(msgList);
-          scrollToBottom(msgScroll);
+          observeReceiptCards(msgList);
+          if (atBottom.messages) scrollToBottom(msgScroll);
         } finally {
           msgObserver.takeRecords();
           msgObserver.observe(msgList, { childList: true, subtree: true });
@@ -2426,11 +2511,18 @@
       msgObserver.observe(msgList, { childList: true, subtree: true });
 
       const drawer = document.getElementById("thread-drawer");
+      let drawerWasEmpty = !drawer.children.length;
       const drawerObserver = new MutationObserver((mutations) => {
         if (!hasContentMutation(mutations)) return;
         drawerObserver.disconnect();
         try {
-          if (!drawer.children.length) {
+          const isEmpty = !drawer.children.length;
+          if (isEmpty !== drawerWasEmpty) {
+            // Freshly opened thread: start pinned to the bottom.
+            if (!isEmpty) atBottom.thread = true;
+            drawerWasEmpty = isEmpty;
+          }
+          if (isEmpty) {
             setThreadExpanded(false);
           } else {
             syncThreadExpandButton();
@@ -2438,7 +2530,14 @@
           enhanceContent(drawer);
           const threadReplies = drawer.querySelector(".thread-replies");
           if (threadReplies) renderReadReceiptsInContainer(threadReplies);
-          scrollToBottom(document.getElementById("thread-scroll"));
+          const threadScroll = document.getElementById("thread-scroll");
+          if (threadScroll && !threadScroll.dataset.atBottomBound) {
+            threadScroll.dataset.atBottomBound = "1";
+            threadScroll.addEventListener("scroll", () => {
+              atBottom.thread = isNearBottom(threadScroll);
+            }, { passive: true });
+          }
+          if (threadScroll && atBottom.thread) scrollToBottom(threadScroll);
         } finally {
           drawerObserver.takeRecords();
           drawerObserver.observe(drawer, { childList: true, subtree: true });
@@ -2449,6 +2548,43 @@
 
     document.addEventListener("htmx:after:swap", (evt) => {
       enhanceContent(evt.target || document);
+    });
+
+    // Composer forms post via htmx with hx-swap="none" — clear the textarea only
+    // after a successful response and surface failures inline instead of
+    // silently dropping the draft.
+    function setComposerError(form, message) {
+      const el = form && form.querySelector(".composer-error");
+      if (!el) return;
+      el.textContent = message || "";
+      el.hidden = !message;
+    }
+
+    function isComposerForm(form) {
+      return !!(form && form.classList && form.classList.contains("composer")
+        && form.getAttribute("hx-post") === "/ui/messages");
+    }
+
+    document.addEventListener("htmx:after:request", (evt) => {
+      const ctx = evt.detail && evt.detail.ctx;
+      const form = ctx && ctx.request && ctx.request.form;
+      if (!isComposerForm(form)) return;
+      const status = ctx.response && ctx.response.status;
+      if (status >= 200 && status < 400) {
+        const ta = form.querySelector("textarea");
+        if (ta) ta.value = "";
+        setComposerError(form, "");
+      } else {
+        let detail = "";
+        try { detail = ctx.text ? (JSON.parse(ctx.text).detail || "") : ""; } catch {}
+        setComposerError(form, detail || `Send failed (HTTP ${status || "error"})`);
+      }
+    });
+
+    document.addEventListener("htmx:error", (evt) => {
+      const ctx = evt.detail && evt.detail.ctx;
+      const form = ctx && ctx.request && ctx.request.form;
+      if (isComposerForm(form)) setComposerError(form, "Send failed (network error)");
     });
 
     // If the tab wakes up after sleep/network drop and SSE is not open, reconnect immediately

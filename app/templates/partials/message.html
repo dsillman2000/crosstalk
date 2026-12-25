@@ -1,4 +1,5 @@
-<article id="msg-{{ msg.id }}"
+{% set dom_id = (dom_prefix | default('msg-')) ~ msg.id %}
+<article id="{{ dom_id }}"
          class="message-card {% if msg.author_kind == 'agent' %}is-agent{% endif %}"
          data-msg-id="{{ msg.id }}"
          data-author="{{ msg.author_handle }}">
@@ -10,7 +11,12 @@
   <div class="message-main">
     <div class="message-meta">
       <span class="author-name">{{ msg.author_display_name }}</span>
-      <span class="author-handle" onclick="insertMention('{{ msg.author_handle }}')">@{{ msg.author_handle }}</span>
+      <span class="author-handle"
+            role="button"
+            tabindex="0"
+            title="Mention @{{ msg.author_handle }}"
+            onclick="insertMention('{{ msg.author_handle }}')"
+            onkeydown="if (event.key === 'Enter') { event.preventDefault(); insertMention('{{ msg.author_handle }}'); }">@{{ msg.author_handle }}</span>
       {% if msg.author_kind == 'agent' %}
       <span class="badge badge-agent">agent</span>
       {% endif %}
@@ -25,8 +31,8 @@
         <span class="msg-owner-actions" hidden>
           <button type="button"
                   class="btn-link"
-                  hx-get="/ui/messages/{{ msg.id }}/edit"
-                  hx-target="#msg-{{ msg.id }}"
+                  hx-get="/ui/messages/{{ msg.id }}/edit?dom_prefix={{ dom_prefix | default('msg-') }}"
+                  hx-target="#{{ dom_id }}"
                   hx-swap="outerHTML">Edit</button>
           <button type="button"
                   class="btn-link btn-danger"
