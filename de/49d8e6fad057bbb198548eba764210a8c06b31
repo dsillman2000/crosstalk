@@ -1,0 +1,29 @@
+tests/test_api.py
+  s_b749f42771cd97::t_157f552677d561 335-356
+app/templates/partials/participants.html
+  s_b749f42771cd97::t_2a6a52d6c338a1 14-38
+app/templates/index.html
+  s_b749f42771cd97::t_30dce9a320f98e 1203
+  s_b749f42771cd97::t_e4c3f3bd9f4a03 1493-1499
+  s_b749f42771cd97::t_f96ae706ba84d9 2805-2870
+  s_b749f42771cd97::t_49b3e38308e05a 3344
+  s_b749f42771cd97::t_a61dff6ed74e5e 93-95
+  s_b749f42771cd97::t_1bc7d6e92ff4c5 406,425-426,432-434,440-473
+  s_b749f42771cd97::t_4b1ebb8a5f3c14 1152-1153,1163,1166,1178,1180,1187
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "de49d8e6fad057bbb198548eba764210a8c06b31",
+  "prompts": {},
+  "sessions": {
+    "s_b749f42771cd97": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "nebula-hyacinth",
+        "model": "unknown"
+      },
+      "human_author": "dsillman2000 <dsillman2000@yahoo.com>"
+    }
+  }
+}
