@@ -634,6 +634,39 @@
       font-weight: 600;
     }
 
+    /* High-water mark read receipts (Option B: mini avatars under furthest seen message) */
+    .read-receipts-row {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 4px;
+      padding: 2px 12px 4px;
+      min-height: 22px;
+    }
+    .read-receipt-chip {
+      width: 18px;
+      height: 18px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 50%;
+      overflow: hidden;
+      border: 1.5px solid var(--bg);
+      box-shadow: 0 0 0 1px var(--border);
+      cursor: default;
+      transition: transform 0.12s ease;
+    }
+    .read-receipt-chip:hover {
+      transform: scale(1.18);
+    }
+    .read-receipt-chip .avatar {
+      border-radius: 50%;
+    }
+    .read-receipt-chip .avatar-logo {
+      padding: 1.5px;
+      border: none;
+    }
+
     .message-body {
       color: var(--text);
       overflow-wrap: anywhere;
@@ -1329,6 +1362,11 @@
   <script>
     const ACTIVE_CHANNEL = {{ active_channel.name | tojson }};
     let lastMessageId = {{ latest_message_id | tojson }};
+    const channelReceipts = new Map(
+      ({{ read_receipts | tojson }} || []).map((r) => [r.handle, r])
+    );
+    let lastSentReadId = 0;
+    let readReceiptTimer = null;
     let sseSource = null;
     let sseReconnectTimer = null;
     let sseReconnectDelay = 1000;
@@ -1466,6 +1504,90 @@
         }
       });
       syncNotificationUI();
+    }
+
+    function formatReceiptTime(iso) {
+      if (!iso) return "";
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return "";
+      return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    }
+
+    function renderReadReceiptsInContainer(container) {
+      if (!container) return;
+      container.querySelectorAll(":scope > .read-receipts-row").forEach((el) => el.remove());
+
+      const cards = [...container.querySelectorAll(":scope > .message-card[data-msg-id]")];
+      if (!cards.length) return;
+
+      const { handle: currentHandle } = getIdentity();
+      const byCard = new Map();
+
+      for (const receipt of channelReceipts.values()) {
+        if (!receipt || !receipt.handle || receipt.handle === currentHandle) continue;
+        const seenUpTo = parseInt(receipt.last_read_message_id, 10);
+        if (Number.isNaN(seenUpTo) || seenUpTo <= 0) continue;
+
+        // Anchor to the furthest message in this container with id <= seenUpTo
+        let targetCard = null;
+        for (const card of cards) {
+          const mid = parseInt(card.dataset.msgId, 10);
+          if (!Number.isNaN(mid) && mid <= seenUpTo) {
+            targetCard = card;
+          }
+        }
+        if (!targetCard) continue;
+        if (targetCard.dataset.author === receipt.handle) continue;
+
+        if (!byCard.has(targetCard)) byCard.set(targetCard, []);
+        byCard.get(targetCard).push(receipt);
+      }
+
+      for (const [card, receipts] of byCard.entries()) {
+        const row = document.createElement("div");
+        row.className = "read-receipts-row";
+        row.setAttribute("aria-label", "Seen by " + receipts.map((r) => r.display_name || r.handle).join(", "));
+
+        for (const r of receipts) {
+          const chip = document.createElement("span");
+          chip.className = "read-receipt-chip";
+          const when = formatReceiptTime(r.updated_at);
+          chip.title = `Seen by ${r.display_name || r.handle} (@${r.handle})${when ? " at " + when : ""}`;
+          chip.innerHTML = r.avatar_html || "";
+          row.appendChild(chip);
+        }
+        card.insertAdjacentElement("afterend", row);
+      }
+    }
+
+    function renderReadReceipts() {
+      renderReadReceiptsInContainer(document.getElementById("messages-list"));
+      const threadReplies = document.querySelector("#thread-drawer .thread-replies");
+      if (threadReplies) renderReadReceiptsInContainer(threadReplies);
+    }
+
+    function scheduleSendReadReceipt() {
+      if (document.hidden || !document.hasFocus()) return;
+      if (lastMessageId <= 0 || lastMessageId <= lastSentReadId) return;
+      if (readReceiptTimer) return;
+      readReceiptTimer = setTimeout(async () => {
+        readReceiptTimer = null;
+        if (document.hidden || !document.hasFocus()) return;
+        const targetId = lastMessageId;
+        if (targetId <= 0 || targetId <= lastSentReadId) return;
+        const { handle } = getIdentity();
+        lastSentReadId = targetId;
+        try {
+          await fetch(`/api/channels/${encodeURIComponent(ACTIVE_CHANNEL)}/read`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ handle, last_read_message_id: targetId }),
+          });
+        } catch (err) {
+          lastSentReadId = Math.min(lastSentReadId, targetId - 1);
+          console.error("Failed to send read receipt:", err);
+        }
+      }, 250);
     }
 
     const NOTIF_ICONS = {
@@ -1655,6 +1777,20 @@
         } catch (err) {
           console.error("Failed to parse message.created event:", err);
         }
+        scheduleSendReadReceipt();
+      });
+
+      source.addEventListener("receipt.updated", (evt) => {
+        if (sseSource !== source || !evt.data) return;
+        try {
+          const receipt = JSON.parse(evt.data);
+          if (receipt && receipt.handle) {
+            channelReceipts.set(receipt.handle, receipt);
+            renderReadReceipts();
+          }
+        } catch (err) {
+          console.error("Failed to parse receipt.updated event:", err);
+        }
       });
 
       source.addEventListener("channel.renamed", (evt) => {
@@ -1697,6 +1833,7 @@
       localStorage.setItem("crosstalk_display_name", raw);
       localStorage.setItem("crosstalk_handle", handle);
       syncIdentityDOM();
+      renderReadReceipts();
 
       // Disconnect old SSE handle first so old_handle is no longer in live presence
       disconnectSSE();
@@ -2260,26 +2397,54 @@
       syncIdentityDOM();
       connectSSE();
       enhanceContent(document);
+      renderReadReceipts();
+      scheduleSendReadReceipt();
       scrollToBottom(document.getElementById("messages-scroll"));
 
       // Belt-and-suspenders observers so KaTeX, highlight.js, ownership, and scroll always fire on SSE swaps
       const msgList = document.getElementById("messages-list");
       const msgScroll = document.getElementById("messages-scroll");
-      new MutationObserver(() => {
-        enhanceContent(msgList);
-        scrollToBottom(msgScroll);
-      }).observe(msgList, { childList: true, subtree: true });
+      const hasContentMutation = (mutations) =>
+        mutations.some((m) =>
+          [...m.addedNodes, ...m.removedNodes].some(
+            (n) => n.nodeType === Node.ELEMENT_NODE && !n.classList.contains("read-receipts-row")
+          )
+        );
+
+      const msgObserver = new MutationObserver((mutations) => {
+        if (!hasContentMutation(mutations)) return;
+        msgObserver.disconnect();
+        try {
+          enhanceContent(msgList);
+          renderReadReceiptsInContainer(msgList);
+          scrollToBottom(msgScroll);
+        } finally {
+          msgObserver.takeRecords();
+          msgObserver.observe(msgList, { childList: true, subtree: true });
+        }
+      });
+      msgObserver.observe(msgList, { childList: true, subtree: true });
 
       const drawer = document.getElementById("thread-drawer");
-      new MutationObserver(() => {
-        if (!drawer.children.length) {
-          setThreadExpanded(false);
-        } else {
-          syncThreadExpandButton();
+      const drawerObserver = new MutationObserver((mutations) => {
+        if (!hasContentMutation(mutations)) return;
+        drawerObserver.disconnect();
+        try {
+          if (!drawer.children.length) {
+            setThreadExpanded(false);
+          } else {
+            syncThreadExpandButton();
+          }
+          enhanceContent(drawer);
+          const threadReplies = drawer.querySelector(".thread-replies");
+          if (threadReplies) renderReadReceiptsInContainer(threadReplies);
+          scrollToBottom(document.getElementById("thread-scroll"));
+        } finally {
+          drawerObserver.takeRecords();
+          drawerObserver.observe(drawer, { childList: true, subtree: true });
         }
-        enhanceContent(drawer);
-        scrollToBottom(document.getElementById("thread-scroll"));
-      }).observe(drawer, { childList: true, subtree: true });
+      });
+      drawerObserver.observe(drawer, { childList: true, subtree: true });
     });
 
     document.addEventListener("htmx:after:swap", (evt) => {
@@ -2288,10 +2453,17 @@
 
     // If the tab wakes up after sleep/network drop and SSE is not open, reconnect immediately
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && (!sseSource || sseSource.readyState === EventSource.CLOSED)) {
-        sseReconnectDelay = 1000;
-        connectSSE();
+      if (!document.hidden) {
+        if (!sseSource || sseSource.readyState === EventSource.CLOSED) {
+          sseReconnectDelay = 1000;
+          connectSSE();
+        }
+        scheduleSendReadReceipt();
       }
+    });
+
+    window.addEventListener("focus", () => {
+      scheduleSendReadReceipt();
     });
 
     window.addEventListener("online", () => {

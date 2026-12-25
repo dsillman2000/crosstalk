@@ -20,8 +20,7 @@ from app.hub import hub
 from app.render import extract_mentions, render_markdown
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-LOGO_SVG_PATH = PROJECT_ROOT / "crosstalk.svg"
+LOGO_SVG_PATH = Path(__file__).resolve().parent / "static" / "crosstalk.svg"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 templates.env.globals["render_avatar"] = icons.render_avatar_html
 
@@ -44,6 +43,31 @@ def enrich_message(msg: dict[str, Any]) -> dict[str, Any]:
     enriched = dict(msg)
     enriched["mentions"] = extract_mentions(msg["content"])
     enriched["html"] = render_markdown(msg["content"])
+    return enriched
+
+
+def enrich_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
+    enriched = dict(receipt)
+    enriched["avatar_html"] = icons.render_avatar_html(
+        receipt["handle"],
+        receipt.get("display_name"),
+        kind=receipt.get("kind", "human"),
+        icon_slug=receipt.get("icon"),
+    )
+    return enriched
+
+
+def record_read_receipt(channel_name: str, handle: str | None, last_read_message_id: int) -> dict[str, Any] | None:
+    if not handle or last_read_message_id <= 0:
+        return None
+    try:
+        updated = db.upsert_read_receipt(channel_name, handle, last_read_message_id)
+    except (KeyError, ValueError):
+        return None
+    if updated is None:
+        return None
+    enriched = enrich_receipt(updated)
+    hub.publish("receipt.updated", enriched, channel=enriched["channel_name"])
     return enriched
 
 
@@ -132,6 +156,11 @@ class ChannelUpdateIn(BaseModel):
     description: str | None = None
 
 
+class ReadReceiptIn(BaseModel):
+    handle: str
+    last_read_message_id: int = Field(ge=1)
+
+
 class MessageIn(BaseModel):
     author_handle: str
     content: str
@@ -176,6 +205,7 @@ async def channel_page(request: Request, channel_name: str):
     channels = db.list_channels()
     messages = [enrich_message(m) for m in db.list_messages(channel["name"], limit=100)]
     latest_message_id = db.get_latest_message_id(channel["name"])
+    read_receipts = [enrich_receipt(r) for r in db.list_read_receipts(channel["name"])]
     participants = get_participants_with_presence()
 
     return templates.TemplateResponse(
@@ -186,6 +216,7 @@ async def channel_page(request: Request, channel_name: str):
             "channels": channels,
             "messages": messages,
             "latest_message_id": latest_message_id,
+            "read_receipts": read_receipts,
             "participants": participants,
         },
     )
@@ -495,6 +526,9 @@ async def sse_html(
                     )
                     yield sse_frame(wrap_hx_partial("#channels-list", "innerHTML", c_html))
                     yield sse_frame(json.dumps(data), event="channel.deleted")
+
+                elif etype == "receipt.updated":
+                    yield sse_frame(json.dumps(data), event="receipt.updated")
         finally:
             hub.unsubscribe(sub)
 
@@ -626,6 +660,32 @@ async def api_delete_channel(channel_name: str):
     return {"deleted": True, "name": deleted["name"]}
 
 
+@app.get("/api/channels/{channel_name}/read")
+async def api_list_read_receipts(channel_name: str):
+    ch = db.get_channel(channel_name)
+    if ch is None:
+        raise HTTPException(status_code=404, detail=f"Channel #{channel_name} not found")
+    receipts = [enrich_receipt(r) for r in db.list_read_receipts(ch["name"])]
+    return {"channel": ch["name"], "receipts": receipts}
+
+
+@app.post("/api/channels/{channel_name}/read")
+async def api_mark_channel_read(channel_name: str, body: ReadReceiptIn):
+    ch = db.get_channel(channel_name)
+    if ch is None:
+        raise HTTPException(status_code=404, detail=f"Channel #{channel_name} not found")
+    try:
+        updated = record_read_receipt(ch["name"], body.handle, body.last_read_message_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if updated is not None:
+        return {"updated": True, "receipt": updated}
+    # Return current receipt if cursor did not advance
+    norm_handle = db.normalize_handle(body.handle)
+    existing = next((r for r in db.list_read_receipts(ch["name"]) if r["handle"] == norm_handle), None)
+    return {"updated": False, "receipt": enrich_receipt(existing) if existing else None}
+
+
 @app.get("/api/channels/{channel_name}/messages")
 async def api_list_messages(
     channel_name: str,
@@ -633,6 +693,7 @@ async def api_list_messages(
     parent_id: int | None = Query(None),
     include_replies: bool = Query(False),
     limit: int = Query(100, ge=1, le=500),
+    handle: str | None = Query(None),
 ):
     ch = db.get_channel(channel_name)
     if ch is None:
@@ -647,6 +708,8 @@ async def api_list_messages(
             limit=limit,
         )
     ]
+    if handle and msgs:
+        record_read_receipt(ch["name"], handle, max(m["id"] for m in msgs))
     return {"channel": ch["name"], "messages": msgs}
 
 
@@ -731,6 +794,8 @@ async def api_events(
             if after is not None and norm_channel is not None:
                 for m in db.list_messages(norm_channel, after=after, include_replies=True, limit=200):
                     enriched = enrich_message(m)
+                    if norm_handle:
+                        record_read_receipt(enriched["channel_name"], norm_handle, enriched["id"])
                     yield sse_frame(
                         json.dumps(enriched),
                         event="message.created",
@@ -747,6 +812,11 @@ async def api_events(
                     continue
                 if event["type"] == "participant.left":
                     break
+                if event["type"] == "message.created" and norm_handle and isinstance(event["data"], dict):
+                    ch_name = event["data"].get("channel_name")
+                    mid = event["data"].get("id")
+                    if ch_name and isinstance(mid, int):
+                        record_read_receipt(ch_name, norm_handle, mid)
                 eid = str(event["data"]["id"]) if isinstance(event["data"], dict) and "id" in event["data"] else None
                 yield sse_frame(json.dumps(event["data"]), event=event["type"], event_id=eid)
         finally:
@@ -782,7 +852,9 @@ async def api_wait(
 
     if msg is None:
         return {"matched": False, "message": None}
-    return {"matched": True, "message": enrich_message(msg)}
+    enriched = enrich_message(msg)
+    record_read_receipt(enriched["channel_name"], handle, enriched["id"])
+    return {"matched": True, "message": enriched}
 
 
 def run() -> None:

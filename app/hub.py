@@ -141,12 +141,19 @@ class EventHub:
         norm_handle = db.normalize_handle(handle)
         norm_channel = db.normalize_channel(channel) if channel else None
 
+        # Fast-path: check already-arrived messages before subscribing/broadcasting presence
+        if after is not None and norm_channel is not None:
+            recent = db.list_messages(norm_channel, after=after, include_replies=True, limit=100)
+            for msg in recent:
+                if _matches_wait(msg, norm_handle, mentions_only):
+                    return msg
+
         # Ensure participant exists so it shows up in the sidebar with listening badge
         db.upsert_participant(norm_handle, kind=kind)
 
         sub = self.subscribe(handle=norm_handle, kind=kind, mode="wait", channel=norm_channel)
         try:
-            # Check for already-arrived messages after cursor to avoid races between polls
+            # Re-check after subscribing to close any race window between fast-path and subscribe
             if after is not None and norm_channel is not None:
                 recent = db.list_messages(norm_channel, after=after, include_replies=True, limit=100)
                 for msg in recent:

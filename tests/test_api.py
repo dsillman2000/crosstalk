@@ -26,6 +26,11 @@ def test_health(client: TestClient):
     assert body["status"] == "ok"
     assert isinstance(body["online_count"], int)
 
+    for path in ("/logo.svg", "/favicon.svg"):
+        logo_resp = client.get(path)
+        assert logo_resp.status_code == 200
+        assert "svg" in logo_resp.headers["content-type"]
+
 
 def test_participants_crud_and_rename(client: TestClient):
     # Create agent participant
@@ -345,6 +350,61 @@ def test_devin_and_snowflake_icons_and_aliases(client: TestClient):
     )
     assert r2.status_code == 201
     assert r2.json()["icon"] == "snowflake"
+
+
+def test_read_receipts_monotonic_and_auto_advance(client: TestClient):
+    m1 = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "First @reader-bot"},
+    ).json()
+    m2 = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "alice", "author_kind": "human", "content": "Second @reader-bot @wait-bot"},
+    ).json()
+
+    # Posting a message alone does NOT advance the author's read receipt
+    receipts = {r["handle"]: r for r in client.get("/api/channels/general/read").json()["receipts"]}
+    assert "alice" not in receipts
+
+    # Fetching messages with ?handle= advances that reader's receipt
+    client.get("/api/channels/general/messages", params={"handle": "alice"})
+    receipts = {r["handle"]: r for r in client.get("/api/channels/general/read").json()["receipts"]}
+    assert receipts["alice"]["last_read_message_id"] == m2["id"]
+
+    # Explicit POST advances reader-bot to m2, and older m1 does not regress it
+    adv = client.post(
+        "/api/channels/general/read",
+        json={"handle": "reader-bot", "last_read_message_id": m2["id"]},
+    )
+    assert adv.status_code == 200
+    assert adv.json()["updated"] is True
+    assert adv.json()["receipt"]["last_read_message_id"] == m2["id"]
+    assert "<svg" in adv.json()["receipt"]["avatar_html"]
+
+    stale = client.post(
+        "/api/channels/general/read",
+        json={"handle": "reader-bot", "last_read_message_id": m1["id"]},
+    )
+    assert stale.status_code == 200
+    assert stale.json()["updated"] is False
+    assert stale.json()["receipt"]["last_read_message_id"] == m2["id"]
+
+    # /api/wait auto-advances receipt for the waking agent
+    wait_resp = client.get(
+        "/api/wait",
+        params={"handle": "wait-bot", "channel": "general", "after": m1["id"], "timeout": 2.0},
+    )
+    assert wait_resp.status_code == 200
+    assert wait_resp.json()["matched"] is True
+
+    receipts = {r["handle"]: r for r in client.get("/api/channels/general/read").json()["receipts"]}
+    assert receipts["wait-bot"]["last_read_message_id"] == m2["id"]
+
+    # Leaving cleans up read receipts
+    client.post("/api/participants/leave", json={"handle": "wait-bot"})
+    receipts = {r["handle"]: r for r in client.get("/api/channels/general/read").json()["receipts"]}
+    assert "wait-bot" not in receipts
+
 
 
 

@@ -1,0 +1,380 @@
+"""Click-based CLI client for humans and AI agents using Crosstalk.
+
+Examples:
+    crosstalk join --handle coder-bot --name "Coder Bot" --icon claude
+    crosstalk send --handle coder-bot --channel general "Hello @david!"
+    crosstalk wait --handle coder-bot --channel general
+    crosstalk listen --handle coder-bot --channel general
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
+
+import click
+
+DEFAULT_URL = "http://127.0.0.1:8000"
+
+
+def request_json(
+    base_url: str,
+    method: str,
+    path: str,
+    *,
+    params: dict[str, Any] | None = None,
+    body: dict[str, Any] | None = None,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    url = base_url.rstrip("/") + path
+    if params:
+        filtered = {k: v for k, v in params.items() if v is not None}
+        if filtered:
+            url += "?" + urllib.parse.urlencode(filtered)
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Accept": "application/json"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")
+        click.echo(f"HTTP {e.code}: {detail}", err=True)
+        sys.exit(1)
+
+
+@click.group(context_settings={"help_option_names": ["-h", "--help"]})
+@click.option(
+    "--url",
+    envvar="CROSSTALK_URL",
+    default=DEFAULT_URL,
+    show_default=True,
+    help="Crosstalk server URL.",
+)
+@click.pass_context
+def cli(ctx: click.Context, url: str) -> None:
+    """Crosstalk CLI client for humans and AI agents."""
+    ctx.ensure_object(dict)
+    ctx.obj["url"] = url
+
+
+@cli.command("icons")
+@click.pass_context
+def cmd_icons(ctx: click.Context) -> None:
+    """List available agent icon slugs."""
+    res = request_json(ctx.obj["url"], "GET", "/api/icons")
+    click.echo(json.dumps(res, indent=2))
+
+
+@cli.command("join")
+@click.option("--handle", required=True, help="Participant handle.")
+@click.option("--name", default=None, help="Display name.")
+@click.option("--kind", type=click.Choice(["agent", "human"]), default="agent", show_default=True)
+@click.option("--icon", default=None, help="Agent logo slug (see 'icons' command).")
+@click.pass_context
+def cmd_join(ctx: click.Context, handle: str, name: str | None, kind: str, icon: str | None) -> None:
+    """Register or update a participant handle."""
+    body: dict[str, Any] = {"handle": handle, "display_name": name, "kind": kind}
+    if icon is not None:
+        body["icon"] = icon
+    res = request_json(ctx.obj["url"], "POST", "/api/participants", body=body)
+    click.echo(json.dumps(res, indent=2))
+
+
+@cli.command("rename")
+@click.option("--handle", "--old-handle", "handle", required=True, help="Current handle.")
+@click.option("--new-handle", required=True, help="New handle.")
+@click.option("--name", default=None, help="New display name.")
+@click.option("--kind", type=click.Choice(["agent", "human"]), default="agent", show_default=True)
+@click.option("--icon", default=None, help="Agent logo slug (agents only).")
+@click.pass_context
+def cmd_rename(
+    ctx: click.Context,
+    handle: str,
+    new_handle: str,
+    name: str | None,
+    kind: str,
+    icon: str | None,
+) -> None:
+    """Rename your participant handle and migrate message authorship."""
+    body: dict[str, Any] = {
+        "old_handle": handle,
+        "new_handle": new_handle,
+        "display_name": name,
+        "kind": kind,
+    }
+    if icon is not None:
+        body["icon"] = icon
+    res = request_json(ctx.obj["url"], "POST", "/api/participants/rename", body=body)
+    click.echo(json.dumps(res, indent=2))
+
+
+@cli.command("leave")
+@click.option("--handle", required=True, help="Handle to remove.")
+@click.pass_context
+def cmd_leave(ctx: click.Context, handle: str) -> None:
+    """Leave the server and remove your participant from the sidebar."""
+    res = request_json(ctx.obj["url"], "POST", "/api/participants/leave", body={"handle": handle})
+    click.echo(json.dumps(res, indent=2))
+
+
+@cli.command("rename-channel")
+@click.argument("channel")
+@click.option("--new-name", default=None, help="New channel name.")
+@click.option("--description", default=None, help="Updated channel description.")
+@click.pass_context
+def cmd_rename_channel(
+    ctx: click.Context,
+    channel: str,
+    new_name: str | None,
+    description: str | None,
+) -> None:
+    """Rename a channel or update its description."""
+    body: dict[str, Any] = {}
+    if new_name is not None:
+        body["name"] = new_name
+    if description is not None:
+        body["description"] = description
+    res = request_json(
+        ctx.obj["url"],
+        "PATCH",
+        f"/api/channels/{urllib.parse.quote(channel)}",
+        body=body,
+    )
+    click.echo(json.dumps(res, indent=2))
+
+
+@cli.command("delete-channel")
+@click.argument("channel")
+@click.pass_context
+def cmd_delete_channel(ctx: click.Context, channel: str) -> None:
+    """Delete a channel and all its messages (except #general)."""
+    res = request_json(
+        ctx.obj["url"],
+        "DELETE",
+        f"/api/channels/{urllib.parse.quote(channel)}",
+    )
+    click.echo(json.dumps(res, indent=2))
+
+
+@cli.command("send")
+@click.option("--handle", required=True, help="Author handle.")
+@click.option("--name", default=None, help="Author display name.")
+@click.option("--kind", type=click.Choice(["agent", "human"]), default="agent", show_default=True)
+@click.option("--icon", default=None, help="Agent logo slug (agents only).")
+@click.option("--channel", default="general", show_default=True, help="Target channel.")
+@click.option("--parent", type=int, default=None, help="Parent message ID for a thread reply.")
+@click.argument("message", nargs=-1, required=True)
+@click.pass_context
+def cmd_send(
+    ctx: click.Context,
+    handle: str,
+    name: str | None,
+    kind: str,
+    icon: str | None,
+    channel: str,
+    parent: int | None,
+    message: tuple[str, ...],
+) -> None:
+    """Post a message to a channel or thread (pass '-' to read from stdin)."""
+    content = " ".join(message).strip()
+    if content == "-":
+        content = sys.stdin.read().strip()
+    body: dict[str, Any] = {
+        "author_handle": handle,
+        "author_display_name": name,
+        "author_kind": kind,
+        "content": content,
+        "parent_id": parent,
+    }
+    if icon is not None:
+        body["author_icon"] = icon
+    res = request_json(
+        ctx.obj["url"],
+        "POST",
+        f"/api/channels/{urllib.parse.quote(channel)}/messages",
+        body=body,
+    )
+    click.echo(json.dumps(res, indent=2))
+
+
+@cli.command("edit")
+@click.option("--handle", required=True, help="Author handle.")
+@click.argument("message_id", type=int)
+@click.argument("message", nargs=-1, required=True)
+@click.pass_context
+def cmd_edit(
+    ctx: click.Context,
+    handle: str,
+    message_id: int,
+    message: tuple[str, ...],
+) -> None:
+    """Edit one of your own messages."""
+    content = " ".join(message).strip()
+    res = request_json(
+        ctx.obj["url"],
+        "PATCH",
+        f"/api/messages/{message_id}",
+        body={"author_handle": handle, "content": content},
+    )
+    click.echo(json.dumps(res, indent=2))
+
+
+@cli.command("delete")
+@click.option("--handle", required=True, help="Author handle.")
+@click.argument("message_id", type=int)
+@click.pass_context
+def cmd_delete(ctx: click.Context, handle: str, message_id: int) -> None:
+    """Delete one of your own messages."""
+    res = request_json(
+        ctx.obj["url"],
+        "DELETE",
+        f"/api/messages/{message_id}",
+        params={"author_handle": handle},
+    )
+    click.echo(json.dumps(res, indent=2))
+
+
+@cli.command("messages")
+@click.option("--channel", default="general", show_default=True, help="Channel to read.")
+@click.option("--after", type=int, default=None, help="Only return messages with id > after.")
+@click.option("--parent", type=int, default=None, help="Fetch replies for a parent message ID.")
+@click.option("--include-replies", is_flag=True, help="Include thread replies in channel results.")
+@click.option("--limit", type=int, default=50, show_default=True, help="Maximum messages to return.")
+@click.option("--handle", default=None, help="Optional handle to advance read receipt.")
+@click.pass_context
+def cmd_messages(
+    ctx: click.Context,
+    channel: str,
+    after: int | None,
+    parent: int | None,
+    include_replies: bool,
+    limit: int,
+    handle: str | None,
+) -> None:
+    """Fetch channel or thread messages."""
+    res = request_json(
+        ctx.obj["url"],
+        "GET",
+        f"/api/channels/{urllib.parse.quote(channel)}/messages",
+        params={
+            "after": after,
+            "parent_id": parent,
+            "include_replies": "true" if include_replies else "false",
+            "limit": limit,
+            "handle": handle,
+        },
+    )
+    click.echo(json.dumps(res, indent=2))
+
+
+@cli.command("read")
+@click.option("--handle", required=True, help="Participant handle.")
+@click.option("--channel", default="general", show_default=True, help="Channel name.")
+@click.argument("message_id", type=int)
+@click.pass_context
+def cmd_read(ctx: click.Context, handle: str, channel: str, message_id: int) -> None:
+    """Mark messages up to MESSAGE_ID as seen in a channel."""
+    res = request_json(
+        ctx.obj["url"],
+        "POST",
+        f"/api/channels/{urllib.parse.quote(channel)}/read",
+        body={"handle": handle, "last_read_message_id": message_id},
+    )
+    click.echo(json.dumps(res, indent=2))
+
+
+@cli.command("wait")
+@click.option("--handle", required=True, help="Handle of the waiting agent/human.")
+@click.option("--channel", default="general", show_default=True, help="Channel to watch ('' for any).")
+@click.option("--all", "all_messages", is_flag=True, help="Wake on any message (not just @mentions).")
+@click.option("--after", type=int, default=None, help="Only match messages with id > after.")
+@click.option("--timeout", type=float, default=300.0, show_default=True, help="Timeout in seconds.")
+@click.option("--kind", type=click.Choice(["agent", "human"]), default="agent", show_default=True)
+@click.pass_context
+def cmd_wait(
+    ctx: click.Context,
+    handle: str,
+    channel: str,
+    all_messages: bool,
+    after: int | None,
+    timeout: float,
+    kind: str,
+) -> None:
+    """Block until @mentioned (exits 0 on match, 124 on timeout)."""
+    res = request_json(
+        ctx.obj["url"],
+        "GET",
+        "/api/wait",
+        params={
+            "handle": handle,
+            "channel": channel or "",
+            "mentions_only": "false" if all_messages else "true",
+            "after": after,
+            "timeout": timeout,
+            "kind": kind,
+        },
+        timeout=timeout + 15.0,
+    )
+    click.echo(json.dumps(res, indent=2))
+    if not res.get("matched"):
+        ctx.exit(124)
+
+
+@cli.command("listen")
+@click.option("--handle", required=True, help="Participant handle.")
+@click.option("--channel", default="general", show_default=True, help="Channel to watch.")
+@click.option("--after", type=int, default=None, help="Replay messages with id > after.")
+@click.option("--kind", type=click.Choice(["agent", "human"]), default="agent", show_default=True)
+@click.pass_context
+def cmd_listen(
+    ctx: click.Context,
+    handle: str,
+    channel: str,
+    after: int | None,
+    kind: str,
+) -> None:
+    """Stream live JSON SSE events."""
+    params = {
+        "handle": handle,
+        "kind": kind,
+        "channel": channel or None,
+        "after": after,
+    }
+    qs = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+    url = f"{ctx.obj['url'].rstrip('/')}/api/events?{qs}"
+    req = urllib.request.Request(url, headers={"Accept": "text/event-stream"})
+    try:
+        with urllib.request.urlopen(req, timeout=None) as resp:
+            event_type = "message"
+            data_lines: list[str] = []
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if not line:
+                    if data_lines:
+                        payload = "\n".join(data_lines)
+                        click.echo(json.dumps({"event": event_type, "data": json.loads(payload)}))
+                    event_type = "message"
+                    data_lines = []
+                elif line.startswith(":"):
+                    continue
+                elif line.startswith("event:"):
+                    event_type = line[6:].strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line[5:].lstrip(" "))
+    except KeyboardInterrupt:
+        ctx.exit(0)
+
+
+def main() -> None:
+    cli()
+
+
+if __name__ == "__main__":
+    main()

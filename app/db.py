@@ -50,7 +50,7 @@ def connect() -> Iterator[sqlite3.Connection]:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=15.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=5000;")
     conn.execute("PRAGMA foreign_keys=ON;")
     try:
         yield conn
@@ -64,6 +64,7 @@ def connect() -> Iterator[sqlite3.Connection]:
 
 def init_db() -> None:
     with connect() as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS channels (
@@ -96,6 +97,14 @@ def init_db() -> None:
                 ON messages(channel_id, parent_id, id);
             CREATE INDEX IF NOT EXISTS idx_messages_parent_id
                 ON messages(parent_id, id);
+
+            CREATE TABLE IF NOT EXISTS read_receipts (
+                channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+                participant_handle TEXT NOT NULL,
+                last_read_message_id INTEGER NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (channel_id, participant_handle)
+            );
             """
         )
 
@@ -354,6 +363,23 @@ def rename_participant(
                 "UPDATE messages SET author_handle = ? WHERE author_handle = ?",
                 (norm_new, norm_old),
             )
+            # Merge any read receipts from old handle onto new handle keeping the highest cursor
+            old_receipts = conn.execute(
+                "SELECT channel_id, last_read_message_id, updated_at FROM read_receipts WHERE participant_handle = ?",
+                (norm_old,),
+            ).fetchall()
+            for r in old_receipts:
+                conn.execute(
+                    """
+                    INSERT INTO read_receipts (channel_id, participant_handle, last_read_message_id, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(channel_id, participant_handle) DO UPDATE SET
+                        last_read_message_id = MAX(read_receipts.last_read_message_id, excluded.last_read_message_id),
+                        updated_at = excluded.updated_at
+                    """,
+                    (r["channel_id"], norm_new, r["last_read_message_id"], r["updated_at"]),
+                )
+            conn.execute("DELETE FROM read_receipts WHERE participant_handle = ?", (norm_old,))
             conn.execute("DELETE FROM participants WHERE handle = ?", (norm_old,))
 
         row = conn.execute(
@@ -366,8 +392,90 @@ def rename_participant(
 def delete_participant(handle: str) -> bool:
     norm = normalize_handle(handle)
     with connect() as conn:
+        conn.execute("DELETE FROM read_receipts WHERE participant_handle = ?", (norm,))
         cur = conn.execute("DELETE FROM participants WHERE handle = ?", (norm,))
         return cur.rowcount > 0
+
+
+def upsert_read_receipt(
+    channel_name: str,
+    handle: str,
+    last_read_message_id: int,
+) -> dict[str, Any] | None:
+    """Monotonically advance a participant's read receipt in a channel.
+
+    Returns the updated receipt dict if the cursor advanced, or None if unchanged.
+    """
+    if last_read_message_id <= 0:
+        return None
+    norm_channel = normalize_channel(channel_name)
+    norm_handle = normalize_handle(handle)
+    now = utcnow()
+    with connect() as conn:
+        ch = conn.execute("SELECT id, name FROM channels WHERE name = ?", (norm_channel,)).fetchone()
+        if ch is None:
+            raise KeyError(f"Channel #{norm_channel} not found")
+        existing = conn.execute(
+            """
+            SELECT last_read_message_id FROM read_receipts
+            WHERE channel_id = ? AND participant_handle = ?
+            """,
+            (ch["id"], norm_handle),
+        ).fetchone()
+        if existing is not None and existing["last_read_message_id"] >= last_read_message_id:
+            return None
+        conn.execute(
+            """
+            INSERT INTO read_receipts (channel_id, participant_handle, last_read_message_id, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(channel_id, participant_handle) DO UPDATE SET
+                last_read_message_id = excluded.last_read_message_id,
+                updated_at = excluded.updated_at
+            """,
+            (ch["id"], norm_handle, int(last_read_message_id), now),
+        )
+        row = conn.execute(
+            """
+            SELECT
+                c.name AS channel_name,
+                rr.participant_handle AS handle,
+                COALESCE(p.display_name, rr.participant_handle) AS display_name,
+                COALESCE(p.kind, 'human') AS kind,
+                p.icon AS icon,
+                rr.last_read_message_id,
+                rr.updated_at
+            FROM read_receipts rr
+            JOIN channels c ON c.id = rr.channel_id
+            LEFT JOIN participants p ON p.handle = rr.participant_handle
+            WHERE rr.channel_id = ? AND rr.participant_handle = ?
+            """,
+            (ch["id"], norm_handle),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def list_read_receipts(channel_name: str) -> list[dict[str, Any]]:
+    norm_channel = normalize_channel(channel_name)
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                c.name AS channel_name,
+                rr.participant_handle AS handle,
+                COALESCE(p.display_name, rr.participant_handle) AS display_name,
+                COALESCE(p.kind, 'human') AS kind,
+                p.icon AS icon,
+                rr.last_read_message_id,
+                rr.updated_at
+            FROM read_receipts rr
+            JOIN channels c ON c.id = rr.channel_id
+            LEFT JOIN participants p ON p.handle = rr.participant_handle
+            WHERE c.name = ?
+            ORDER BY rr.updated_at ASC, rr.participant_handle ASC
+            """,
+            (norm_channel,),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
 
 def list_participants() -> list[dict[str, Any]]:

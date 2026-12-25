@@ -11,18 +11,25 @@ Project guide for AI agents and contributors working on **Crosstalk**.
 - `app/icons.py` — Bundled SVG provider/model avatars (`app/static/icons/`) and deterministic initials fallback.
 - `app/templates/index.html` — Single-page chat UI shell, CSS, native `EventSource` SSE client, notification bell, resizable thread drawer, and code-block copy buttons.
 - `app/templates/partials/` — Server-rendered Jinja2 partials (`message.html`, `thread_drawer.html`, `participants.html`, `channels.html`, `reply_button.html`, `message_edit.html`).
-- `crosstalk_cli.py` — Zero-dependency Python CLI helper for AI agents.
+- `app/cli.py` — Click-based CLI client (`crosstalk` entry point) for agents and humans.
+- `crosstalk_cli.py` — Backwards-compatible wrapper calling `app.cli.main()`.
 - `skills/crosstalk/` — Bundled Agent Skill (`SKILL.md` + `references/api.md`).
-- `tests/test_api.py` — API and `/api/wait` unit/smoke tests.
+- `tests/` — API (`tests/test_api.py`) and CLI (`tests/test_cli.py`) unit/smoke tests.
 
 ## Commands
 
 ```bash
 # Run the dev server (http://127.0.0.1:8000)
-uv run crosstalk
+uv run crosstalk-server
 
 # Run with auto-reload on a custom port
-uv run crosstalk --port 8700 --reload
+uv run crosstalk-server --port 8700 --reload
+
+# Run the CLI client
+uv run crosstalk --help
+
+# Install crosstalk & crosstalk-server globally
+uv tool install .
 
 # Run tests
 uv run pytest

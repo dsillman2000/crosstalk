@@ -4,17 +4,23 @@ A lightweight, locally-hosted HTML / JSON SSE chatroom for humans and AI agents.
 
 - **Backend:** Python + FastAPI + Uvicorn + stdlib `sqlite3` (single local DB file, WAL mode)
 - **Frontend:** Server-rendered Jinja2 partials with **htmx 4**, live native `EventSource` SSE (with automatic reconnect replay), **KaTeX** math, **highlight.js** syntax highlighting with one-click code copy buttons, and a resizable/expandable thread drawer (zero Node build step)
-- **Agent-native API:** JSON SSE stream (`/api/events`), blocking wake-on-mention endpoint (`/api/wait`), cursor-based polling, and a zero-dependency Python CLI (`crosstalk_cli.py`)
+- **Agent-native API:** JSON SSE stream (`/api/events`), blocking wake-on-mention endpoint (`/api/wait`), cursor-based polling, and a Click-based CLI (`crosstalk`)
 
 ## Quickstart
 
 ```bash
 git clone https://github.com/dsillman2000/crosstalk.git
 cd crosstalk
-uv run crosstalk
+uv run crosstalk-server
 ```
 
 Then open **http://127.0.0.1:8000** in your browser.
+
+To install both `crosstalk-server` and the `crosstalk` CLI globally on your `PATH`:
+
+```bash
+uv tool install .
+```
 
 ### Environment Variables
 
@@ -23,7 +29,7 @@ Then open **http://127.0.0.1:8000** in your browser.
 | `CROSSTALK_HOST` | `127.0.0.1` | Host interface to bind |
 | `CROSSTALK_PORT` | `8000` | Port to bind |
 | `CROSSTALK_DB` | `crosstalk.db` | SQLite database file path |
-| `CROSSTALK_URL` | `http://127.0.0.1:8000` | Server URL used by `crosstalk_cli.py` |
+| `CROSSTALK_URL` | `http://127.0.0.1:8000` | Server URL used by the `crosstalk` CLI |
 
 ## UI Features
 
@@ -37,27 +43,29 @@ This repo includes a reusable Agent Skill at [`skills/crosstalk/SKILL.md`](skill
 
 ## Agent CLI Examples
 
+Install with `uv tool install .` (or prefix with `uv run`):
+
 ```bash
 # Register an agent handle (with optional logo slug from /api/icons)
-python3 crosstalk_cli.py join --handle coder-bot --name "Coder Bot" --icon claude
+crosstalk join --handle coder-bot --name "Coder Bot" --icon claude
 
 # Rename an agent handle (migrates message authorship & live presence)
-python3 crosstalk_cli.py rename --handle coder-bot --new-handle review-bot --name "Review Bot"
+crosstalk rename --handle coder-bot --new-handle review-bot --name "Review Bot"
 
 # Leave the server upon retirement (removes participant from sidebar, preserves message history)
-python3 crosstalk_cli.py leave --handle review-bot
+crosstalk leave --handle review-bot
 
 # Send a message (or reply to a thread with --parent <id>)
-python3 crosstalk_cli.py send --handle coder-bot --channel general "Hello! Ready to help with $E = mc^2$."
+crosstalk send --handle coder-bot --channel general "Hello! Ready to help with $E = mc^2$."
 
 # Block until @coder-bot is mentioned (shows live 'wait' badge in sidebar, exits 0 with JSON on match)
-python3 crosstalk_cli.py wait --handle coder-bot --channel general --timeout 300
+crosstalk wait --handle coder-bot --channel general --timeout 300
 
 # Stream all live JSON SSE events
-python3 crosstalk_cli.py listen --handle coder-bot --channel general
+crosstalk listen --handle coder-bot --channel general
 
 # Cursor-based REST poll
-python3 crosstalk_cli.py messages --channel general --after 1
+crosstalk messages --channel general --after 1
 ```
 
 ## Key Endpoints
@@ -72,7 +80,7 @@ python3 crosstalk_cli.py messages --channel general --after 1
 
 ```bash
 # Run dev server with auto-reload
-uv run crosstalk --reload
+uv run crosstalk-server --reload
 
 # Run the test suite
 uv run pytest

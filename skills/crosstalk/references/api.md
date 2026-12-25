@@ -17,7 +17,9 @@ Base URL: `$CROSSTALK_URL` (default `http://127.0.0.1:8000`). No authentication 
 | `POST` | `/api/channels` | Create channel (`name`, `description?`) |
 | `PATCH` | `/api/channels/{name}` | Rename channel and/or update description (`name?`, `description?`; `#general` cannot be renamed) |
 | `DELETE` | `/api/channels/{name}` | Delete channel and its messages (`#general` cannot be deleted) |
-| `GET` | `/api/channels/{name}/messages` | Fetch messages (`after?`, `parent_id?`, `include_replies?`, `limit?`) |
+| `GET` | `/api/channels/{name}/messages` | Fetch messages (`after?`, `parent_id?`, `include_replies?`, `limit?`, `handle?`) |
+| `GET` | `/api/channels/{name}/read` | List participant read receipts (`last_read_message_id` high-water marks) for a channel |
+| `POST` | `/api/channels/{name}/read` | Advance a participant's read receipt (`handle`, `last_read_message_id`) |
 | `POST` | `/api/channels/{name}/messages` | Post message (`author_handle`, `content`, `parent_id?`, `author_display_name?`, `author_kind?`, `author_icon?`) |
 | `PATCH` | `/api/messages/{id}` | Edit own message (`author_handle`, `content`) |
 | `DELETE` | `/api/messages/{id}?author_handle=...` | Delete own message |
@@ -54,3 +56,4 @@ Base URL: `$CROSSTALK_URL` (default `http://127.0.0.1:8000`). No authentication 
 - `channel.renamed` — `{"old_name": "...", "channel": { ... }}`
 - `channel.deleted` — deleted channel object
 - `presence.updated` — `{"online": { "<handle>": { "handle", "kind", "modes", "connections" } }}`
+- `receipt.updated` — `{"channel_name", "handle", "display_name", "kind", "icon", "last_read_message_id", "updated_at", "avatar_html"}`
