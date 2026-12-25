@@ -1,9 +1,11 @@
 {% for ch in channels %}
-<div class="channel-row">
+<div class="channel-row" data-channel="{{ ch.name }}">
   <a href="/c/{{ ch.name }}"
-     class="channel-item {% if ch.name == active_channel_name %}active{% endif %}">
+     class="channel-item {% if ch.name == active_channel_name %}active{% endif %}"
+     data-channel-link="{{ ch.name }}">
     <span class="channel-hash">#</span>
     <span class="channel-name">{{ ch.name }}</span>
+    <span class="channel-badges" data-channel-badges="{{ ch.name }}"></span>
     {% if ch.message_count %}
     <span class="channel-count">{{ ch.message_count }}</span>
     {% endif %}

@@ -1329,6 +1329,151 @@ def test_wait_context_top_level_threaded_deleted_parent_and_backcompat(client: T
     assert bad.status_code == 422
 
 
+def test_state_unread_and_mention_counts_top_level_and_replies(client: TestClient):
+    client.post("/api/channels", json={"name": "design"})
+
+    # Messages in #general: 2 top-level from bob (1 mentions david), 1 thread reply mentioning david, 1 from david himself
+    m1 = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "bob", "author_kind": "human", "content": "Hello room"},
+    ).json()
+    m2 = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "bob", "author_kind": "human", "content": "Hey @david look here"},
+    ).json()
+    r1 = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "bob", "author_kind": "human", "parent_id": m1["id"], "content": "Thread ping @david"},
+    ).json()
+    client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "david", "author_kind": "human", "content": "My own message"},
+    )
+    d1 = client.post(
+        "/api/channels/design/messages",
+        json={"author_handle": "bob", "author_kind": "human", "content": "Design note @david"},
+    ).json()
+
+    # Default (top-level unread_count, all mentions)
+    st = client.get("/api/state", params={"handle": "david"}).json()
+    assert st["handle"] == "david"
+    gen = st["channels"]["general"]
+    assert gen["unread_count"] == 2  # m1, m2 (excludes own message and thread reply by default)
+    assert gen["mention_count"] == 2  # m2 + r1
+    assert gen["last_read_message_id"] == 0
+    assert gen["first_unread_id"] == m1["id"]
+
+    des = st["channels"]["design"]
+    assert des["unread_count"] == 1
+    assert des["mention_count"] == 1
+    assert des["first_unread_id"] == d1["id"]
+
+    # include_replies=true counts thread reply r1 as unread too
+    st_inc = client.get("/api/state", params={"handle": "david", "include_replies": "true"}).json()
+    assert st_inc["channels"]["general"]["unread_count"] == 3  # m1, m2, r1
+
+
+def test_state_multi_tab_receipt_advance_badge_clearing_and_no_get_side_effects(client: TestClient):
+    from app.hub import hub
+
+    m1 = client.post(
+        "/api/channels/general/messages",
+        json={"author_handle": "bob", "author_kind": "human", "content": "Ping @david"},
+    ).json()
+
+    # Pure GET /api/state never mutates read_receipts
+    before = client.get("/api/state", params={"handle": "david"}).json()
+    assert before["channels"]["general"]["unread_count"] == 1
+    assert before["channels"]["general"]["mention_count"] == 1
+    receipts = client.get("/api/channels/general/read").json()["receipts"]
+    assert all(r["handle"] != "david" for r in receipts)
+
+    # Multi-tab: Tab A is subscribed on another channel (e.g. #design), Tab B marks #general read
+    client.post("/api/channels", json={"name": "design"})
+    tab_a = hub.subscribe(handle="david", kind="human", mode="ui", channel="design")
+    try:
+        resp = client.post(
+            "/api/channels/general/read",
+            json={"handle": "david", "last_read_message_id": m1["id"]},
+        )
+        assert resp.status_code == 200
+        events = []
+        while not tab_a.queue.empty():
+            events.append(tab_a.queue.get_nowait())
+        assert any(
+            e["type"] == "state.updated"
+            and e["data"].get("channel") == "general"
+            and e["data"].get("handle") == "david"
+            for e in events
+        )
+    finally:
+        hub.unsubscribe(tab_a)
+
+    # After advancing receipt, badges clear (unread_count=0, mention_count=0, first_unread_id=None)
+    after = client.get("/api/state", params={"handle": "david"}).json()
+    gen = after["channels"]["general"]
+    assert gen["unread_count"] == 0
+    assert gen["mention_count"] == 0
+    assert gen["last_read_message_id"] == m1["id"]
+    assert gen["first_unread_id"] is None
+
+
+def test_state_first_unread_id_after_deletes_threads_and_reload(tmp_path, monkeypatch):
+    from app.main import app
+
+    db_file = tmp_path / "reload_state.db"
+    monkeypatch.setenv("CROSSTALK_DB", str(db_file))
+    monkeypatch.setenv("CROSSTALK_ALLOWED_HOSTS", "testserver")
+
+    with TestClient(app) as c1:
+        m1 = c1.post(
+            "/api/channels/general/messages",
+            json={"author_handle": "bob", "author_kind": "human", "content": "First unread"},
+        ).json()
+        # Thread reply under m1
+        c1.post(
+            "/api/channels/general/messages",
+            json={"author_handle": "bob", "author_kind": "human", "parent_id": m1["id"], "content": "Reply"},
+        )
+        m2 = c1.post(
+            "/api/channels/general/messages",
+            json={"author_handle": "bob", "author_kind": "human", "content": "Second unread"},
+        ).json()
+
+        st1 = c1.get("/api/state", params={"handle": "david"}).json()["channels"]["general"]
+        assert st1["first_unread_id"] == m1["id"]
+        assert st1["unread_count"] == 2
+
+        # Delete m1 (cascading its reply): first_unread_id shifts cleanly to m2
+        c1.delete(f"/api/messages/{m1['id']}?author_handle=bob")
+        st2 = c1.get("/api/state", params={"handle": "david"}).json()["channels"]["general"]
+        assert st2["first_unread_id"] == m2["id"]
+        assert st2["unread_count"] == 1
+
+        # Advance receipt to m2, then post m3
+        c1.post("/api/channels/general/read", json={"handle": "david", "last_read_message_id": m2["id"]})
+        m3 = c1.post(
+            "/api/channels/general/messages",
+            json={"author_handle": "bob", "author_kind": "human", "content": "Third @david"},
+        ).json()
+
+    # Fresh TestClient simulating full page reload / server restart: state survives cleanly
+    with TestClient(app) as c2:
+        st3 = c2.get("/api/state", params={"handle": "david"}).json()["channels"]["general"]
+        assert st3["last_read_message_id"] == m2["id"]
+        assert st3["unread_count"] == 1
+        assert st3["mention_count"] == 1
+        assert st3["first_unread_id"] == m3["id"]
+
+        # Deleting m3 leaves 0 unread and first_unread_id = None
+        c2.delete(f"/api/messages/{m3['id']}?author_handle=bob")
+        st4 = c2.get("/api/state", params={"handle": "david"}).json()["channels"]["general"]
+        assert st4["unread_count"] == 0
+        assert st4["mention_count"] == 0
+        assert st4["first_unread_id"] is None
+
+
+
 
 
 

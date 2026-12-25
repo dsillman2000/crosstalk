@@ -151,6 +151,16 @@ def record_read_receipt(channel_name: str, handle: str | None, last_read_message
     if enriched is None:
         return None
     publish_logged_event(ev, channel=enriched["channel_name"])
+    hub.publish(
+        "state.updated",
+        {
+            "channel": enriched["channel_name"],
+            "handle": enriched["handle"],
+            "last_read_message_id": enriched["last_read_message_id"],
+            "reason": "receipt.updated",
+        },
+        channel=None,
+    )
     return enriched
 
 
@@ -380,6 +390,11 @@ async def ui_create_message(
         raise HTTPException(status_code=400, detail=str(e))
 
     publish_logged_event(ev, channel=enriched["channel_name"])
+    hub.publish(
+        "state.updated",
+        {"channel": enriched["channel_name"], "reason": "message.created"},
+        channel=None,
+    )
     # SSE delivers the message to all connected tabs (including sender), so return empty 204
     return HTMLResponse(content="", status_code=204)
 
@@ -462,6 +477,11 @@ async def ui_delete_message(message_id: int, author_handle: str = Query(...)):
 
     for ev in events:
         publish_logged_event(ev, channel=ev["payload"]["channel_name"])
+    hub.publish(
+        "state.updated",
+        {"channel": deleted["channel_name"], "reason": "message.deleted"},
+        channel=None,
+    )
     return HTMLResponse(content="", status_code=200)
 
 
@@ -610,6 +630,9 @@ def render_sse_html_event(
 
     elif etype == "receipt.updated":
         frames.append(sse_frame(json.dumps(data), event="receipt.updated", event_id=eid))
+
+    elif etype == "state.updated":
+        frames.append(sse_frame(json.dumps(data), event="state.updated"))
 
     return frames, norm_channel
 
@@ -954,6 +977,11 @@ async def api_create_message(channel_name: str, body: MessageIn):
         raise HTTPException(status_code=400, detail=str(e))
 
     publish_logged_event(ev, channel=enriched["channel_name"])
+    hub.publish(
+        "state.updated",
+        {"channel": enriched["channel_name"], "reason": "message.created"},
+        channel=None,
+    )
     hub.publish("presence.updated", {"online": hub.presence_snapshot()}, channel=None)
     return enriched
 
@@ -986,6 +1014,11 @@ async def api_delete_message(message_id: int, author_handle: str = Query(...)):
 
     for ev in events:
         publish_logged_event(ev, channel=ev["payload"]["channel_name"])
+    hub.publish(
+        "state.updated",
+        {"channel": deleted["channel_name"], "reason": "message.deleted"},
+        channel=None,
+    )
     return {"deleted": True, "id": deleted["id"]}
 
 
@@ -1105,6 +1138,17 @@ async def api_events(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.get("/api/state")
+async def api_unread_state(
+    handle: str = Query(..., description="Handle to compute unread and mention counts for"),
+    include_replies: bool = Query(False, description="Include thread replies in unread_count"),
+):
+    try:
+        return db.get_unread_state(handle, include_replies=include_replies)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.get("/api/inbox")

@@ -263,6 +263,79 @@
       margin-left: auto;
       padding-left: 6px;
     }
+    .channel-item.has-unread .channel-name {
+      color: var(--text);
+      font-weight: 700;
+    }
+    .channel-badges {
+      margin-left: auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .channel-badges:not(:empty) + .channel-count {
+      display: none;
+    }
+    .channel-unread-badge,
+    .channel-mention-badge {
+      font-size: 10px;
+      font-weight: 700;
+      line-height: 1;
+      padding: 2px 6px;
+      border-radius: 999px;
+      font-family: var(--mono);
+    }
+    .channel-unread-badge {
+      background: var(--bg-elevated);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .channel-mention-badge {
+      background: var(--danger);
+      color: #ffffff;
+    }
+    .jump-unread-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px 20px;
+      background: var(--accent-soft);
+      border-bottom: 1px solid rgba(108, 140, 255, 0.32);
+      font-size: 12px;
+      flex-shrink: 0;
+    }
+    .jump-unread-bar[hidden] { display: none; }
+    .jump-unread-summary {
+      font-weight: 600;
+      color: var(--text);
+    }
+    .jump-unread-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .unread-divider {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin: 8px 4px;
+      color: var(--danger);
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      user-select: none;
+    }
+    .unread-divider::before,
+    .unread-divider::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      background: var(--danger);
+      opacity: 0.45;
+    }
     .channel-actions {
       display: none;
       align-items: center;
@@ -1331,6 +1404,14 @@
         </div>
       </header>
 
+      <div id="jump-unread-bar" class="jump-unread-bar" hidden>
+        <span id="jump-unread-summary" class="jump-unread-summary"></span>
+        <div class="jump-unread-actions">
+          <button type="button" class="btn-primary btn-sm" onclick="jumpToFirstUnread()">Jump to first unread</button>
+          <button type="button" class="btn-secondary btn-sm" onclick="markActiveChannelRead()">Mark as read</button>
+        </div>
+      </div>
+
       <div id="messages-scroll" class="messages-scroll">
         <div id="messages-list" class="messages-list" aria-live="polite">
           {% for msg in messages %}
@@ -1484,6 +1565,8 @@
     );
     let lastSentReadId = 0;
     let readReceiptTimer = null;
+    let unreadStateByChannel = {};
+    let unreadStateTimer = null;
     let sseSource = null;
     let sseReconnectTimer = null;
     let sseReconnectDelay = 1000;
@@ -1572,6 +1655,9 @@
           target.innerHTML = partial.innerHTML;
           if (window.htmx && typeof htmx.process === "function") {
             htmx.process(target);
+          }
+          if (target.id === "channels-list") {
+            applyChannelBadges();
           }
           continue;
         }
@@ -1917,6 +2003,134 @@
       }
     }
 
+    function applyChannelBadges() {
+      document.querySelectorAll("#channels-list [data-channel-badges]").forEach((el) => {
+        const chName = el.dataset.channelBadges;
+        const st = unreadStateByChannel[chName];
+        const unread = st ? (st.unread_count || 0) : 0;
+        const mentions = st ? (st.mention_count || 0) : 0;
+        const link = el.closest(".channel-item");
+        if (link) {
+          link.classList.toggle("has-unread", unread > 0 || mentions > 0);
+        }
+        el.innerHTML = "";
+        if (mentions > 0) {
+          const mb = document.createElement("span");
+          mb.className = "channel-mention-badge";
+          mb.title = `${mentions} unread mention${mentions === 1 ? "" : "s"}`;
+          mb.textContent = `@${mentions}`;
+          el.appendChild(mb);
+        }
+        if (unread > 0) {
+          const ub = document.createElement("span");
+          ub.className = "channel-unread-badge";
+          ub.title = `${unread} unread message${unread === 1 ? "" : "s"}`;
+          ub.textContent = String(unread);
+          el.appendChild(ub);
+        }
+      });
+    }
+
+    function renderUnreadDivider() {
+      const msgList = document.getElementById("messages-list");
+      if (!msgList) return;
+      const existing = document.getElementById("unread-divider");
+      const st = unreadStateByChannel[ACTIVE_CHANNEL];
+      const firstId = st && st.unread_count > 0 ? st.first_unread_id : null;
+      if (!firstId) {
+        if (existing) existing.remove();
+        return;
+      }
+      const targetCard = document.getElementById(`msg-${firstId}`);
+      if (!targetCard || targetCard.parentNode !== msgList) {
+        if (existing) existing.remove();
+        return;
+      }
+      if (existing && existing.nextElementSibling === targetCard) return;
+      if (existing) existing.remove();
+      const divider = document.createElement("div");
+      divider.id = "unread-divider";
+      divider.className = "unread-divider";
+      divider.setAttribute("role", "separator");
+      divider.innerHTML = "<span>New messages</span>";
+      msgList.insertBefore(divider, targetCard);
+    }
+
+    function updateJumpUnreadBar() {
+      const bar = document.getElementById("jump-unread-bar");
+      const summary = document.getElementById("jump-unread-summary");
+      if (!bar || !summary) return;
+      const st = unreadStateByChannel[ACTIVE_CHANNEL];
+      const unread = st ? (st.unread_count || 0) : 0;
+      const mentions = st ? (st.mention_count || 0) : 0;
+      const firstId = st ? st.first_unread_id : null;
+      if (unread <= 0 || !firstId) {
+        bar.hidden = true;
+        return;
+      }
+      let text = `${unread} unread message${unread === 1 ? "" : "s"}`;
+      if (mentions > 0) {
+        text += ` · ${mentions} mention${mentions === 1 ? "" : "s"}`;
+      }
+      summary.textContent = text;
+      bar.hidden = false;
+    }
+
+    function jumpToFirstUnread() {
+      const st = unreadStateByChannel[ACTIVE_CHANNEL];
+      const firstId = st ? st.first_unread_id : null;
+      const target = document.getElementById("unread-divider") || (firstId ? document.getElementById(`msg-${firstId}`) : null);
+      if (target) {
+        target.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    }
+
+    async function markActiveChannelRead() {
+      const cards = document.querySelectorAll("#messages-list > .message-card[data-msg-id]");
+      let highestId = lastMessageId;
+      for (const card of cards) {
+        const id = parseInt(card.dataset.msgId, 10);
+        if (!Number.isNaN(id) && id > highestId) highestId = id;
+      }
+      if (highestId <= 0) return;
+      maxSeenTopLevelId = Math.max(maxSeenTopLevelId, highestId);
+      lastSentReadId = highestId;
+      const { handle } = getIdentity();
+      try {
+        await fetch(`/api/channels/${encodeURIComponent(ACTIVE_CHANNEL)}/read`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ handle, last_read_message_id: highestId }),
+        });
+      } catch (err) {
+        console.error("Failed to mark channel read:", err);
+      }
+      await refreshUnreadState();
+    }
+
+    async function refreshUnreadState() {
+      const { handle } = getIdentity();
+      try {
+        const resp = await fetch(`/api/state?handle=${encodeURIComponent(handle)}`);
+        if (!resp.ok) return;
+        const data = await resp.json();
+        unreadStateByChannel = (data && data.channels) ? data.channels : {};
+        applyChannelBadges();
+        renderUnreadDivider();
+        updateJumpUnreadBar();
+      } catch (err) {
+        console.error("Failed to refresh unread state:", err);
+      }
+    }
+
+    function scheduleRefreshUnreadState() {
+      if (unreadStateTimer) return;
+      unreadStateTimer = setTimeout(() => {
+        unreadStateTimer = null;
+        refreshUnreadState();
+      }, 120);
+    }
+
     function connectSSE() {
       disconnectSSE();
       const { displayName, handle } = getIdentity();
@@ -1934,6 +2148,8 @@
         if (sseSource !== source) return;
         sseReconnectDelay = 1000;
         setSSEStatus("live", true);
+        // Resync unread/mention badges from server after connect or Last-Event-ID replay
+        scheduleRefreshUnreadState();
       };
 
       source.onmessage = (evt) => {
@@ -1954,6 +2170,7 @@
           console.error("Failed to parse message.created event:", err);
         }
         scheduleSendReadReceipt();
+        scheduleRefreshUnreadState();
       });
 
       source.addEventListener("receipt.updated", (evt) => {
@@ -1968,6 +2185,12 @@
         } catch (err) {
           console.error("Failed to parse receipt.updated event:", err);
         }
+        scheduleRefreshUnreadState();
+      });
+
+      source.addEventListener("state.updated", (evt) => {
+        if (sseSource !== source) return;
+        scheduleRefreshUnreadState();
       });
 
       source.addEventListener("resync", (evt) => {
@@ -1986,6 +2209,7 @@
         } catch (err) {
           console.error("Failed to handle resync event:", err);
         }
+        scheduleRefreshUnreadState();
       });
 
       source.addEventListener("channel.renamed", (evt) => {
@@ -2884,11 +3108,24 @@
       const msgScroll = document.getElementById("messages-scroll");
       msgScroll.addEventListener("scroll", () => {
         atBottom.messages = isNearBottom(msgScroll);
+        if (atBottom.messages && !document.hidden && document.hasFocus()) {
+          const lastCard = msgList.querySelector(":scope > .message-card[data-msg-id]:last-of-type");
+          if (lastCard) {
+            const id = parseInt(lastCard.dataset.msgId, 10);
+            if (!Number.isNaN(id) && id > maxSeenTopLevelId) {
+              maxSeenTopLevelId = id;
+              scheduleSendReadReceipt();
+            }
+          }
+        }
       }, { passive: true });
       const hasContentMutation = (mutations) =>
         mutations.some((m) =>
           [...m.addedNodes, ...m.removedNodes].some(
-            (n) => n.nodeType === Node.ELEMENT_NODE && !n.classList.contains("read-receipts-row")
+            (n) =>
+              n.nodeType === Node.ELEMENT_NODE &&
+              !n.classList.contains("read-receipts-row") &&
+              !n.classList.contains("unread-divider")
           )
         );
 
@@ -2898,6 +3135,7 @@
         try {
           enhanceContent(msgList);
           renderReadReceiptsInContainer(msgList);
+          renderUnreadDivider();
           observeReceiptCards(msgList);
           if (atBottom.messages) scrollToBottom(msgScroll);
         } finally {

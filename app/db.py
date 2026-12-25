@@ -855,6 +855,82 @@ def list_read_receipts(channel_name: str) -> list[dict[str, Any]]:
         return [dict(r) for r in rows]
 
 
+def get_unread_state(handle: str, *, include_replies: bool = False) -> dict[str, Any]:
+    """Compute per-channel unread_count, mention_count, last_read_message_id, and first_unread_id.
+
+    Pure read-only query — never mutates read_receipts or participant state.
+    """
+    norm_handle = normalize_handle(handle)
+    with connect() as conn:
+        ch_rows = conn.execute(
+            """
+            SELECT id, name
+            FROM channels
+            ORDER BY CASE WHEN name = 'general' THEN 0 ELSE 1 END, name ASC
+            """
+        ).fetchall()
+
+        rr_rows = conn.execute(
+            "SELECT channel_id, last_read_message_id FROM read_receipts WHERE participant_handle = ?",
+            (norm_handle,),
+        ).fetchall()
+        receipts_by_ch = {int(r["channel_id"]): int(r["last_read_message_id"]) for r in rr_rows}
+
+        channels_state: dict[str, dict[str, Any]] = {}
+        for ch in ch_rows:
+            cid = int(ch["id"])
+            cname = ch["name"]
+            last_read = receipts_by_ch.get(cid, 0)
+
+            if include_replies:
+                unread_row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt, MIN(id) AS first_id
+                    FROM messages
+                    WHERE channel_id = ? AND id > ? AND author_handle != ?
+                    """,
+                    (cid, last_read, norm_handle),
+                ).fetchone()
+            else:
+                unread_row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt, MIN(id) AS first_id
+                    FROM messages
+                    WHERE channel_id = ? AND parent_id IS NULL AND id > ? AND author_handle != ?
+                    """,
+                    (cid, last_read, norm_handle),
+                ).fetchone()
+
+            mention_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM mentions mn
+                JOIN messages m ON m.id = mn.message_id
+                WHERE mn.handle = ?
+                  AND m.channel_id = ?
+                  AND m.id > ?
+                  AND m.author_handle != ?
+                """,
+                (norm_handle, cid, last_read, norm_handle),
+            ).fetchone()
+
+            unread_count = int(unread_row["cnt"]) if unread_row else 0
+            first_unread_id = int(unread_row["first_id"]) if (unread_row and unread_row["first_id"] is not None) else None
+            mention_count = int(mention_row["cnt"]) if mention_row else 0
+
+            channels_state[cname] = {
+                "unread_count": unread_count,
+                "mention_count": mention_count,
+                "last_read_message_id": last_read,
+                "first_unread_id": first_unread_id,
+            }
+
+    return {
+        "handle": norm_handle,
+        "channels": channels_state,
+    }
+
+
 def list_participants() -> list[dict[str, Any]]:
     with connect() as conn:
         rows = conn.execute(
