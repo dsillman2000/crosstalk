@@ -353,6 +353,37 @@ def test_devin_and_snowflake_icons_and_aliases(client: TestClient):
     assert r2.json()["icon"] == "snowflake"
 
 
+def test_presence_grace_period_keeps_agent_online_and_clears_on_leave():
+    import asyncio
+    from app.hub import EventHub
+
+    async def scenario():
+        test_hub = EventHub(grace_seconds=0.15)
+        sub = test_hub.subscribe(handle="worker-bot", kind="agent", mode="wait", channel="general")
+        snap = test_hub.presence_snapshot()
+        assert "worker-bot" in snap
+        assert snap["worker-bot"]["modes"] == ["wait"]
+
+        # Unsubscribe (e.g. wait returned): stays online during grace window without 'wait' badge
+        test_hub.unsubscribe(sub)
+        grace_snap = test_hub.presence_snapshot()
+        assert "worker-bot" in grace_snap
+        assert grace_snap["worker-bot"]["modes"] == []
+
+        # After grace expires, agent goes offline
+        await asyncio.sleep(0.22)
+        assert "worker-bot" not in test_hub.presence_snapshot()
+
+        # Explicit disconnect_handle (leave) clears grace immediately
+        sub2 = test_hub.subscribe(handle="retiring-bot", kind="agent", mode="wait", channel="general")
+        test_hub.unsubscribe(sub2)
+        assert "retiring-bot" in test_hub.presence_snapshot()
+        test_hub.disconnect_handle("retiring-bot")
+        assert "retiring-bot" not in test_hub.presence_snapshot()
+
+    asyncio.run(scenario())
+
+
 def test_read_receipts_monotonic_and_auto_advance(client: TestClient):
     m1 = client.post(
         "/api/channels/general/messages",

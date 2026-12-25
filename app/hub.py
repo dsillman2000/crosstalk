@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -13,6 +14,7 @@ from app.render import extract_mentions
 # receipts, and edit/delete events must never fill (and evict) wait queues.
 WAIT_EVENT_TYPES = frozenset({"message.created", "participant.left", "channel.renamed", "channel.deleted"})
 PRIORITY_EVENT_TYPES = WAIT_EVENT_TYPES
+PRESENCE_GRACE_SECONDS = 10.0
 
 
 @dataclass(eq=False)
@@ -25,8 +27,45 @@ class Subscriber:
 
 
 class EventHub:
-    def __init__(self) -> None:
+    def __init__(self, *, grace_seconds: float = PRESENCE_GRACE_SECONDS) -> None:
         self._subscribers: set[Subscriber] = set()
+        self._grace_seconds = grace_seconds
+        self._grace: dict[str, dict[str, Any]] = {}
+
+    def _cancel_grace(self, handle: str) -> bool:
+        entry = self._grace.pop(handle, None)
+        if entry is None:
+            return False
+        timer = entry.get("timer")
+        if timer is not None:
+            timer.cancel()
+        return True
+
+    def _start_grace(self, handle: str, kind: str) -> None:
+        if self._grace_seconds <= 0:
+            return
+        self._cancel_grace(handle)
+        expires_at = time.monotonic() + self._grace_seconds
+        timer = None
+        try:
+            loop = asyncio.get_running_loop()
+            timer = loop.call_later(self._grace_seconds, self._expire_grace, handle)
+        except RuntimeError:
+            timer = None
+        self._grace[handle] = {
+            "handle": handle,
+            "kind": kind,
+            "expires_at": expires_at,
+            "timer": timer,
+        }
+
+    def _expire_grace(self, handle: str) -> None:
+        entry = self._grace.pop(handle, None)
+        if entry is None:
+            return
+        # Only broadcast if the handle did not reconnect in the meantime
+        if not any(s.handle == handle for s in self._subscribers):
+            self._broadcast_presence()
 
     def subscribe(
         self,
@@ -42,6 +81,8 @@ class EventHub:
                 norm_handle = db.normalize_handle(handle)
             except ValueError:
                 norm_handle = None
+        if norm_handle:
+            self._cancel_grace(norm_handle)
         sub = Subscriber(handle=norm_handle, kind=kind, mode=mode, channel=channel)
         self._subscribers.add(sub)
         if norm_handle:
@@ -52,14 +93,18 @@ class EventHub:
         was_present = sub in self._subscribers
         self._subscribers.discard(sub)
         if was_present and sub.handle:
+            still_connected = any(s.handle == sub.handle for s in self._subscribers)
+            if not still_connected and self._grace_seconds > 0:
+                self._start_grace(sub.handle, sub.kind)
             self._broadcast_presence()
 
     def disconnect_handle(self, handle: str) -> int:
-        """Remove all live subscribers for a handle (e.g. when leaving the server)."""
+        """Remove all live subscribers and grace presence for a handle (e.g. when leaving)."""
         try:
             norm = db.normalize_handle(handle)
         except ValueError:
             return 0
+        had_grace = self._cancel_grace(norm)
         removed = 0
         for sub in list(self._subscribers):
             if sub.handle == norm:
@@ -70,7 +115,7 @@ class EventHub:
                     {"type": "participant.left", "channel": None, "data": {"handle": norm}},
                     priority=True,
                 )
-        if removed:
+        if removed or had_grace:
             self._broadcast_presence()
         return removed
 
@@ -104,12 +149,19 @@ class EventHub:
                 if kind in ("human", "agent"):
                     sub.kind = kind
                 updated += 1
+        old_grace = self._grace.get(norm_old)
+        if old_grace is not None:
+            grace_kind = kind if kind in ("human", "agent") else old_grace["kind"]
+            self._cancel_grace(norm_old)
+            if not any(s.handle == norm_new for s in self._subscribers):
+                self._start_grace(norm_new, grace_kind)
+            updated += 1
         if updated:
             self._broadcast_presence()
         return updated
 
     def presence_snapshot(self) -> dict[str, dict[str, Any]]:
-        """Return currently active handles derived from live SSE and /wait connections."""
+        """Return currently active handles derived from live SSE, /wait, and grace-period presence."""
         active: dict[str, dict[str, Any]] = {}
         for sub in self._subscribers:
             if not sub.handle:
@@ -122,6 +174,20 @@ class EventHub:
             entry["connections"] += 1
             if sub.kind == "agent":
                 entry["kind"] = "agent"
+
+        now = time.monotonic()
+        for h, g in list(self._grace.items()):
+            if g["expires_at"] <= now:
+                self._cancel_grace(h)
+                continue
+            if h not in active:
+                active[h] = {
+                    "handle": h,
+                    "kind": g["kind"],
+                    "modes": set(),
+                    "connections": 0,
+                }
+
         return {
             h: {
                 "handle": info["handle"],
@@ -228,6 +294,8 @@ class EventHub:
             after=after,
         )
         if match is not None:
+            if not any(s.handle == norm_handle for s in self._subscribers):
+                self._start_grace(norm_handle, live_kind)
             return match
 
         sub = self.subscribe(handle=norm_handle, kind=live_kind, mode="wait", channel=norm_channel)

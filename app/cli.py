@@ -10,6 +10,7 @@ Examples:
 from __future__ import annotations
 
 import json
+import shlex
 import sys
 import urllib.error
 import urllib.parse
@@ -296,6 +297,33 @@ def cmd_read(ctx: click.Context, handle: str, channel: str, message_id: int) -> 
     click.echo(json.dumps(res, indent=2))
 
 
+def _format_wait_restart_cmd(
+    *,
+    url: str,
+    handle: str,
+    channel: str,
+    all_messages: bool,
+    after: int | None,
+    timeout: float,
+    kind: str,
+) -> str:
+    parts = ["crosstalk"]
+    if url != DEFAULT_URL:
+        parts.extend(["--url", shlex.quote(url)])
+    parts.extend(["wait", "--handle", shlex.quote(handle)])
+    if channel != "general":
+        parts.extend(["--channel", shlex.quote(channel)])
+    if all_messages:
+        parts.append("--all")
+    if after is not None:
+        parts.extend(["--after", str(after)])
+    if timeout != 300.0:
+        parts.extend(["--timeout", str(int(timeout) if timeout.is_integer() else timeout)])
+    if kind != "agent":
+        parts.extend(["--kind", kind])
+    return " ".join(parts)
+
+
 @cli.command("wait")
 @click.option("--handle", required=True, help="Handle of the waiting agent/human.")
 @click.option("--channel", default="general", show_default=True, help="Channel to watch ('' for any).")
@@ -331,8 +359,42 @@ def cmd_wait(
         timeout=timeout + 15.0,
     )
     click.echo(json.dumps(res, indent=2))
-    if not res.get("matched"):
-        ctx.exit(124)
+    if res.get("matched"):
+        msg = res.get("message") or {}
+        next_after = msg.get("id", after)
+        restart_cmd = _format_wait_restart_cmd(
+            url=ctx.obj["url"],
+            handle=handle,
+            channel=channel,
+            all_messages=all_messages,
+            after=next_after,
+            timeout=timeout,
+            kind=kind,
+        )
+        click.echo(
+            f"[crosstalk] Poller returned message #{next_after}. "
+            f"Restart your poller immediately (within 10s grace period to stay online):\n"
+            f"  {restart_cmd}",
+            err=True,
+        )
+        return
+
+    restart_cmd = _format_wait_restart_cmd(
+        url=ctx.obj["url"],
+        handle=handle,
+        channel=channel,
+        all_messages=all_messages,
+        after=after,
+        timeout=timeout,
+        kind=kind,
+    )
+    click.echo(
+        f"[crosstalk] Poller timed out with no new messages. "
+        f"Restart your poller immediately (within 10s grace period to stay online):\n"
+        f"  {restart_cmd}",
+        err=True,
+    )
+    ctx.exit(124)
 
 
 @cli.command("listen")

@@ -792,6 +792,82 @@
       border-top: 1px solid var(--border);
       background: var(--bg-sidebar);
     }
+    .mention-popover {
+      position: fixed;
+      z-index: 600;
+      width: 280px;
+      max-width: calc(100vw - 24px);
+      background: var(--bg-sidebar);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.42);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .mention-popover[hidden] { display: none; }
+    .mention-popover-list {
+      max-height: 240px;
+      overflow-y: auto;
+      padding: 5px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .mention-popover-item {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 8px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+      text-align: left;
+      cursor: pointer;
+    }
+    .mention-popover-item:hover,
+    .mention-popover-item.active {
+      background: var(--accent-soft);
+    }
+    .mention-popover-item.active {
+      outline: 1px solid rgba(108, 140, 255, 0.35);
+    }
+    .mention-popover-names {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      overflow: hidden;
+    }
+    .mention-popover-display {
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .mention-popover-handle {
+      color: var(--text-muted);
+      font-size: 11px;
+      font-family: var(--mono);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .mention-popover-footer {
+      padding: 5px 10px;
+      border-top: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--text-muted);
+      background: var(--bg);
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+    }
     .composer textarea, .edit-form textarea {
       width: 100%;
       background: var(--bg);
@@ -1293,6 +1369,15 @@
          aria-label="Resize thread drawer"
          title="Drag to resize (drag to left sidebar or double-click to expand)"></div>
     <aside id="thread-drawer" class="thread-drawer"></aside>
+  </div>
+
+  <!-- @mention Autocomplete Popover -->
+  <div id="mention-popover" class="mention-popover" role="listbox" aria-label="Mention suggestions" hidden>
+    <div id="mention-popover-list" class="mention-popover-list"></div>
+    <div class="mention-popover-footer">
+      <span>↑↓ navigate</span>
+      <span>Tab / Enter select · Esc close</span>
+    </div>
   </div>
 
   <!-- Dedicated Settings Modal -->
@@ -2014,13 +2099,269 @@
       target.focus();
     }
 
+    const mentionState = {
+      open: false,
+      textarea: null,
+      start: 0,
+      end: 0,
+      items: [],
+      activeIndex: 0,
+    };
+
+    function getLiveParticipants() {
+      const list = document.getElementById("participants-list");
+      if (!list) return [];
+      const result = [];
+      list.querySelectorAll(".participant-item").forEach((el) => {
+        const handleText = (el.querySelector(".participant-handle")?.textContent || "").trim().replace(/^@/, "");
+        if (!handleText) return;
+        const displayName = (el.querySelector(".participant-name")?.textContent || handleText).trim();
+        const avatarEl = el.querySelector(".avatar-wrap");
+        const isAgent = Boolean(el.querySelector(".badge-agent"));
+        const isOnline = el.classList.contains("is-online");
+        result.push({
+          handle: handleText,
+          displayName,
+          avatarHTML: avatarEl ? avatarEl.outerHTML : "",
+          isAgent,
+          isOnline,
+        });
+      });
+      return result;
+    }
+
+    function findMentionQuery(textarea) {
+      if (!textarea) return null;
+      const pos = textarea.selectionStart;
+      if (pos == null || pos !== textarea.selectionEnd) return null;
+      const before = textarea.value.slice(0, pos);
+      const match = before.match(/(?:^|[\s([{"'])@([a-zA-Z0-9_-]*)$/);
+      if (!match) return null;
+      const query = match[1];
+      const start = pos - query.length - 1; // index of '@'
+      return { start, end: pos, query };
+    }
+
+    function filterMentionParticipants(query) {
+      const q = (query || "").toLowerCase();
+      const all = getLiveParticipants();
+      if (!q) return all.slice(0, 10);
+
+      const prefixMatches = [];
+      const substringMatches = [];
+      for (const p of all) {
+        const h = p.handle.toLowerCase();
+        const d = p.displayName.toLowerCase();
+        if (h.startsWith(q) || d.startsWith(q)) {
+          prefixMatches.push(p);
+        } else if (h.includes(q) || d.includes(q)) {
+          substringMatches.push(p);
+        }
+      }
+      return [...prefixMatches, ...substringMatches].slice(0, 10);
+    }
+
+    function positionMentionPopover(textarea) {
+      const popover = document.getElementById("mention-popover");
+      if (!popover || !textarea) return;
+      const rect = textarea.getBoundingClientRect();
+      const popWidth = Math.min(300, Math.max(240, rect.width * 0.6));
+      popover.style.width = `${Math.round(popWidth)}px`;
+      const left = Math.max(12, Math.min(rect.left, window.innerWidth - popWidth - 12));
+      popover.style.left = `${Math.round(left)}px`;
+      const bottom = Math.max(12, window.innerHeight - rect.top + 6);
+      popover.style.bottom = `${Math.round(bottom)}px`;
+      popover.style.top = "auto";
+    }
+
+    function renderMentionPopover() {
+      const popover = document.getElementById("mention-popover");
+      const listEl = document.getElementById("mention-popover-list");
+      if (!popover || !listEl) return;
+
+      if (!mentionState.open || !mentionState.items.length) {
+        popover.hidden = true;
+        return;
+      }
+
+      listEl.innerHTML = "";
+      mentionState.items.forEach((item, idx) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "mention-popover-item" + (idx === mentionState.activeIndex ? " active" : "");
+        btn.setAttribute("role", "option");
+        btn.setAttribute("aria-selected", idx === mentionState.activeIndex ? "true" : "false");
+
+        const names = document.createElement("span");
+        names.className = "mention-popover-names";
+        const disp = document.createElement("span");
+        disp.className = "mention-popover-display";
+        disp.textContent = item.displayName;
+        const hdl = document.createElement("span");
+        hdl.className = "mention-popover-handle";
+        hdl.textContent = "@" + item.handle;
+        names.append(disp, hdl);
+
+        if (item.avatarHTML) {
+          const av = document.createElement("span");
+          av.innerHTML = item.avatarHTML;
+          if (av.firstElementChild) btn.appendChild(av.firstElementChild);
+        }
+        btn.appendChild(names);
+
+        if (item.isAgent) {
+          const badge = document.createElement("span");
+          badge.className = "badge badge-agent";
+          badge.textContent = "agent";
+          btn.appendChild(badge);
+        }
+
+        btn.addEventListener("mouseenter", () => {
+          if (mentionState.activeIndex !== idx) {
+            mentionState.activeIndex = idx;
+            updateMentionActiveHighlight();
+          }
+        });
+        btn.addEventListener("mousedown", (e) => {
+          e.preventDefault();
+          applyMentionSelection(idx);
+        });
+
+        listEl.appendChild(btn);
+      });
+
+      positionMentionPopover(mentionState.textarea);
+      popover.hidden = false;
+    }
+
+    function updateMentionActiveHighlight() {
+      const listEl = document.getElementById("mention-popover-list");
+      if (!listEl) return;
+      [...listEl.children].forEach((el, idx) => {
+        const isActive = idx === mentionState.activeIndex;
+        el.classList.toggle("active", isActive);
+        el.setAttribute("aria-selected", isActive ? "true" : "false");
+        if (isActive) el.scrollIntoView({ block: "nearest" });
+      });
+    }
+
+    function closeMentionPopover() {
+      mentionState.open = false;
+      mentionState.items = [];
+      mentionState.activeIndex = 0;
+      const popover = document.getElementById("mention-popover");
+      if (popover) popover.hidden = true;
+    }
+
+    function applyMentionSelection(index = mentionState.activeIndex) {
+      const item = mentionState.items[index];
+      const ta = mentionState.textarea;
+      if (!item || !ta) {
+        closeMentionPopover();
+        return;
+      }
+      const before = ta.value.slice(0, mentionState.start);
+      const after = ta.value.slice(mentionState.end);
+      const inserted = `@${item.handle} `;
+      ta.value = before + inserted + after;
+      const cursor = before.length + inserted.length;
+      ta.setSelectionRange(cursor, cursor);
+      ta.focus();
+      closeMentionPopover();
+    }
+
+    function updateMentionAutocomplete(textarea) {
+      const found = findMentionQuery(textarea);
+      if (!found) {
+        closeMentionPopover();
+        return;
+      }
+      const matches = filterMentionParticipants(found.query);
+      if (!matches.length) {
+        closeMentionPopover();
+        return;
+      }
+      const prevHandle = mentionState.items[mentionState.activeIndex]?.handle;
+      mentionState.open = true;
+      mentionState.textarea = textarea;
+      mentionState.start = found.start;
+      mentionState.end = found.end;
+      mentionState.items = matches;
+      const preservedIdx = prevHandle ? matches.findIndex((m) => m.handle === prevHandle) : -1;
+      mentionState.activeIndex = preservedIdx >= 0 ? preservedIdx : 0;
+      renderMentionPopover();
+    }
+
+    function handleMentionKeydown(evt) {
+      if (!mentionState.open || mentionState.textarea !== evt.target) return false;
+      if (evt.key === "ArrowDown") {
+        evt.preventDefault();
+        mentionState.activeIndex = (mentionState.activeIndex + 1) % mentionState.items.length;
+        updateMentionActiveHighlight();
+        return true;
+      }
+      if (evt.key === "ArrowUp") {
+        evt.preventDefault();
+        mentionState.activeIndex = (mentionState.activeIndex - 1 + mentionState.items.length) % mentionState.items.length;
+        updateMentionActiveHighlight();
+        return true;
+      }
+      if (evt.key === "Tab" || (evt.key === "Enter" && !evt.shiftKey)) {
+        evt.preventDefault();
+        applyMentionSelection(mentionState.activeIndex);
+        return true;
+      }
+      if (evt.key === "Escape") {
+        evt.preventDefault();
+        closeMentionPopover();
+        return true;
+      }
+      return false;
+    }
+
+    function isMentionTextarea(el) {
+      return Boolean(el && el.tagName === "TEXTAREA" && el.closest(".composer, .edit-form"));
+    }
+
+    document.addEventListener("input", (evt) => {
+      if (isMentionTextarea(evt.target)) {
+        updateMentionAutocomplete(evt.target);
+      }
+    });
+
+    document.addEventListener("click", (evt) => {
+      if (isMentionTextarea(evt.target)) {
+        updateMentionAutocomplete(evt.target);
+      } else if (!evt.target.closest?.("#mention-popover")) {
+        closeMentionPopover();
+      }
+    });
+
+    document.addEventListener("keydown", (evt) => {
+      if (isMentionTextarea(evt.target) && !evt.target.hasAttribute("onkeydown")) {
+        handleMentionKeydown(evt);
+      }
+    });
+
+    document.addEventListener("focusout", (evt) => {
+      if (mentionState.open && evt.target === mentionState.textarea) {
+        setTimeout(() => {
+          if (document.activeElement !== mentionState.textarea) {
+            closeMentionPopover();
+          }
+        }, 120);
+      }
+    });
+
     function handleComposerKey(evt) {
       // Don't hijack Enter while an IME composition (e.g. CJK input) is in flight.
       if (evt.isComposing) return;
+      if (handleMentionKeydown(evt)) return;
       if (evt.key === "Enter" && !evt.shiftKey) {
         evt.preventDefault();
         const form = evt.target.closest("form");
         if (form && evt.target.value.trim()) {
+          closeMentionPopover();
           form.requestSubmit();
         }
       }

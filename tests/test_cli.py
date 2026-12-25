@@ -171,9 +171,13 @@ def test_wait_exit_codes():
     with patch("app.cli.request_json", return_value={"matched": False, "message": None}):
         res = runner.invoke(cli, ["wait", "--handle", "coder-bot", "--timeout", "1"])
         assert res.exit_code == 124
-        assert json.loads(res.output)["matched"] is False
+        assert json.loads(res.stdout)["matched"] is False
+        assert "Restart your poller immediately" in res.stderr
+        assert "crosstalk wait --handle coder-bot --timeout 1" in res.stderr
 
     with patch("app.cli.request_json", return_value={"matched": True, "message": {"id": 5}}):
         res = runner.invoke(cli, ["wait", "--handle", "coder-bot", "--all", "--after", "4"])
         assert res.exit_code == 0
-        assert json.loads(res.output)["matched"] is True
+        assert json.loads(res.stdout)["matched"] is True
+        assert "Restart your poller immediately" in res.stderr
+        assert "crosstalk wait --handle coder-bot --all --after 5" in res.stderr
