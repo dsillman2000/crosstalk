@@ -882,12 +882,107 @@
       align-items: center;
       gap: 8px;
     }
-    .message-card .msg-actions .btn-link:not(.has-replies) {
+    .message-card .msg-actions .btn-link:not(.has-replies),
+    .message-card .msg-actions .msg-menu-trigger {
       opacity: 0;
     }
     .message-card:hover .msg-actions .btn-link,
-    .message-card:focus-within .msg-actions .btn-link {
+    .message-card:focus-within .msg-actions .btn-link,
+    .message-card:hover .msg-actions .msg-menu-trigger,
+    .message-card:focus-within .msg-actions .msg-menu-trigger,
+    .message-card .msg-menu-control.is-open .msg-menu-trigger,
+    .message-card .msg-menu-trigger.copied {
       opacity: 1;
+    }
+    .msg-menu-control {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+    }
+    .msg-menu-trigger {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      height: 24px;
+      min-width: 24px;
+      padding: 0 5px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-muted);
+      cursor: pointer;
+      transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+    }
+    .msg-menu-trigger svg {
+      width: 14px;
+      height: 14px;
+      display: block;
+    }
+    .msg-menu-trigger:hover,
+    .msg-menu-control.is-open .msg-menu-trigger {
+      background: var(--bg-hover);
+      border-color: var(--border);
+      color: var(--text);
+    }
+    .msg-menu-trigger.copied {
+      color: var(--agent);
+      border-color: rgba(52, 211, 153, 0.35);
+      background: var(--agent-soft);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 0 7px;
+    }
+    .msg-menu {
+      position: absolute;
+      top: calc(100% + 4px);
+      right: 0;
+      min-width: 168px;
+      background: var(--bg-sidebar);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.42);
+      padding: 4px;
+      z-index: 260;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .msg-menu[hidden] { display: none; }
+    .msg-menu.drop-up {
+      top: auto;
+      bottom: calc(100% + 4px);
+    }
+    .msg-menu-item {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 8px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 12px;
+      font-weight: 500;
+      text-align: left;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .msg-menu-item:hover,
+    .msg-menu-item:focus-visible {
+      background: var(--bg-hover);
+      outline: none;
+    }
+    .msg-menu-icon {
+      width: 14px;
+      height: 14px;
+      flex-shrink: 0;
+      color: var(--text-muted);
+    }
+    .msg-menu-item:hover .msg-menu-icon {
+      color: var(--text);
     }
 
     .reply-btn.has-replies {
@@ -1016,7 +1111,12 @@
       border: 1px solid var(--border);
       padding: 5px 10px;
     }
-    .markdown-body a { color: var(--accent); }
+    .markdown-body a {
+      color: var(--accent);
+      text-decoration: underline;
+      text-underline-offset: 2px;
+      word-break: break-word;
+    }
     .mention {
       background: var(--accent-soft);
       color: var(--mention-text);
@@ -1465,7 +1565,8 @@
       .channel-actions { display: inline-flex; }
       .channel-count { display: none; }
       .participant-remove { opacity: 0.7; }
-      .message-card .msg-actions .btn-link:not(.has-replies) { opacity: 0.75; }
+      .message-card .msg-actions .btn-link:not(.has-replies),
+      .message-card .msg-actions .msg-menu-trigger { opacity: 0.75; }
     }
   </style>
 </head>
@@ -2177,6 +2278,7 @@
       if (!menu || !trigger) return;
       const opening = menu.hidden;
       closeChanMenu();
+      closeMessageMenus();
       menu.hidden = !opening;
       trigger.setAttribute("aria-expanded", opening ? "true" : "false");
       if (opening) syncNotificationUI();
@@ -2196,6 +2298,7 @@
       if (!menu || !trigger) return;
       const opening = menu.hidden;
       closeNotifMenu();
+      closeMessageMenus();
       menu.hidden = !opening;
       trigger.setAttribute("aria-expanded", opening ? "true" : "false");
     }
@@ -2205,6 +2308,83 @@
       const trigger = document.getElementById("chan-menu-trigger");
       if (menu) menu.hidden = true;
       if (trigger) trigger.setAttribute("aria-expanded", "false");
+    }
+
+    function closeMessageMenus(exceptControl = null) {
+      document.querySelectorAll(".msg-menu-control.is-open").forEach((ctrl) => {
+        if (exceptControl && ctrl === exceptControl) return;
+        ctrl.classList.remove("is-open");
+        const menu = ctrl.querySelector(".msg-menu");
+        const trigger = ctrl.querySelector(".msg-menu-trigger");
+        if (menu) {
+          menu.hidden = true;
+          menu.classList.remove("drop-up");
+        }
+        if (trigger) trigger.setAttribute("aria-expanded", "false");
+      });
+    }
+
+    function toggleMessageMenu(evt, trigger) {
+      evt.stopPropagation();
+      const ctrl = trigger && trigger.closest(".msg-menu-control");
+      const menu = ctrl && ctrl.querySelector(".msg-menu");
+      if (!ctrl || !menu) return;
+      const opening = menu.hidden;
+      closeNotifMenu();
+      closeChanMenu();
+      closeMessageMenus(opening ? ctrl : null);
+      if (!opening) {
+        ctrl.classList.remove("is-open");
+        menu.hidden = true;
+        menu.classList.remove("drop-up");
+        trigger.setAttribute("aria-expanded", "false");
+        return;
+      }
+      ctrl.classList.add("is-open");
+      menu.hidden = false;
+      menu.classList.remove("drop-up");
+      const triggerRect = trigger.getBoundingClientRect();
+      const menuHeight = menu.offsetHeight || 88;
+      if (triggerRect.bottom + menuHeight + 16 > window.innerHeight) {
+        menu.classList.add("drop-up");
+      }
+      trigger.setAttribute("aria-expanded", "true");
+    }
+
+    const MSG_MENU_ICON_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <line x1="4" y1="7" x2="20" y2="7"></line>
+      <line x1="4" y1="12" x2="20" y2="12"></line>
+      <line x1="4" y1="17" x2="20" y2="17"></line>
+    </svg>`;
+
+    async function copyMessageContent(evt, itemEl, mode = "markdown") {
+      evt.stopPropagation();
+      const card = itemEl && itemEl.closest(".message-card");
+      const ctrl = itemEl && itemEl.closest(".msg-menu-control");
+      const trigger = ctrl && ctrl.querySelector(".msg-menu-trigger");
+      if (!card) return;
+      let text = "";
+      if (mode === "text") {
+        const body = card.querySelector(".message-body");
+        text = body ? body.innerText.trim() : (card.dataset.rawContent || "");
+      } else {
+        text = card.dataset.rawContent ?? "";
+      }
+      closeMessageMenus();
+      try {
+        await copyTextToClipboard(text);
+        if (trigger) {
+          clearTimeout(trigger._copyTimer);
+          trigger.classList.add("copied");
+          trigger.innerHTML = `${CHECK_ICON_SVG}<span>Copied</span>`;
+          trigger._copyTimer = setTimeout(() => {
+            trigger.classList.remove("copied");
+            trigger.innerHTML = MSG_MENU_ICON_SVG;
+          }, 1500);
+        }
+      } catch (err) {
+        console.error("Failed to copy message:", err);
+      }
     }
 
     async function setNotificationMode(mode) {
@@ -3321,6 +3501,7 @@
         if (backdrop && !backdrop.hidden) closeSettings();
         closeNotifMenu();
         closeChanMenu();
+        closeMessageMenus();
       }
     });
 
@@ -3332,6 +3513,9 @@
       const chanControl = document.getElementById("chan-menu-control");
       if (chanControl && !chanControl.contains(evt.target)) {
         closeChanMenu();
+      }
+      if (!evt.target.closest(".msg-menu-control")) {
+        closeMessageMenus();
       }
     });
 

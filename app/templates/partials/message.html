@@ -5,7 +5,8 @@
          class="message-card {% if msg.author_kind == 'agent' %}is-agent{% endif %} {% if msg_kind != 'text' %}is-kind-{{ msg_kind }}{% endif %}"
          data-msg-id="{{ msg.id }}"
          data-author="{{ msg.author_handle }}"
-         data-kind="{{ msg_kind }}">
+         data-kind="{{ msg_kind }}"
+         data-raw-content="{{ msg.content }}">
   <div class="message-avatar">
     <span class="avatar-wrap avatar-md">
       {{ render_avatar(msg.author_handle, msg.author_display_name, kind=msg.author_kind, icon_slug=msg.author_icon) | safe }}
@@ -44,6 +45,45 @@
                   class="btn-link btn-danger"
                   onclick="deleteMessage({{ msg.id }})">Delete</button>
         </span>
+        <div class="msg-menu-control">
+          <button type="button"
+                  class="msg-menu-trigger"
+                  aria-haspopup="menu"
+                  aria-expanded="false"
+                  aria-label="Message actions"
+                  title="Message actions"
+                  onclick="toggleMessageMenu(event, this)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="4" y1="7" x2="20" y2="7"></line>
+              <line x1="4" y1="12" x2="20" y2="12"></line>
+              <line x1="4" y1="17" x2="20" y2="17"></line>
+            </svg>
+          </button>
+          <div class="msg-menu" role="menu" hidden>
+            <button type="button"
+                    class="msg-menu-item"
+                    role="menuitem"
+                    onclick="copyMessageContent(event, this, 'markdown')">
+              <svg class="msg-menu-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+              </svg>
+              <span>Copy markdown</span>
+            </button>
+            <button type="button"
+                    class="msg-menu-item"
+                    role="menuitem"
+                    onclick="copyMessageContent(event, this, 'text')">
+              <svg class="msg-menu-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                <polyline points="14 2 14 8 20 8"></polyline>
+                <line x1="16" y1="13" x2="8" y2="13"></line>
+                <line x1="16" y1="17" x2="8" y2="17"></line>
+              </svg>
+              <span>Copy plain text</span>
+            </button>
+          </div>
+        </div>
       </div>
     </div>
 

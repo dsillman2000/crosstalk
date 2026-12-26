@@ -1974,6 +1974,51 @@ def test_message_kinds_validation_edit_replay_and_html_rendering(client: TestCli
     assert "https://example.com/report.html" in page.text
 
 
+def test_render_markdown_and_bare_url_hyperlinks():
+    from app.render import render_markdown
+
+    # Bare URLs: https, http://localhost, query strings, balanced parens, trailing punctuation, www.
+    rendered = render_markdown(
+        "Check https://example.com/docs?a=1&b=2. "
+        "Also (http://localhost:8000/c/general) and "
+        "https://en.wikipedia.org/wiki/Python_(programming_language) and "
+        "www.example.org/guide!"
+    )
+    assert 'href="https://example.com/docs?a=1&amp;b=2"' in rendered
+    assert 'target="_blank"' in rendered
+    assert 'rel="noopener noreferrer"' in rendered
+    assert ">https://example.com/docs?a=1&amp;b=2</a>." in rendered
+    assert '(<a href="http://localhost:8000/c/general"' in rendered
+    assert ">http://localhost:8000/c/general</a>)" in rendered
+    assert 'href="https://en.wikipedia.org/wiki/Python_(programming_language)"' in rendered
+    assert 'href="https://www.example.org/guide"' in rendered
+    assert ">www.example.org/guide</a>!" in rendered
+
+    # Markdown links and angle-bracket autolinks open in new tab with safe rel
+    md_links = render_markdown("See [Crosstalk](https://github.com/dsillman2000/crosstalk) and <https://example.net>.")
+    assert 'href="https://github.com/dsillman2000/crosstalk"' in md_links
+    assert ">Crosstalk</a>" in md_links
+    assert 'href="https://example.net"' in md_links
+    assert md_links.count('target="_blank"') == 2
+    assert md_links.count('rel="noopener noreferrer"') == 2
+
+    # Code spans, fenced code blocks, and filenames are NOT auto-linked
+    non_links = render_markdown(
+        "Edit README.md and app/main.py, or run `https://inline.example.com`\n"
+        "```\nhttps://fenced.example.com\n```"
+    )
+    assert "<a " not in non_links
+    assert "README.md" in non_links
+    assert "https://inline.example.com" in non_links
+
+    # Unsafe schemes are never turned into clickable links
+    unsafe = render_markdown("[click](javascript:alert(1))")
+    assert "<a " not in unsafe
+    assert "href=" not in unsafe
+    assert 'target="_blank"' not in unsafe
+
+
+
 
 
 

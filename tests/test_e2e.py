@@ -245,3 +245,57 @@ def test_e2e_thread_drawer_scroll_stays_within_viewport(live_server: str):
             assert metrics["composerBottom"] <= metrics["vh"] + 1
         finally:
             browser.close()
+
+
+def test_e2e_message_menu_copy_markdown_and_plain_text(live_server: str):
+    with playwright_sync.sync_playwright() as p:
+        try:
+            browser = _launch_browser(p)
+        except Exception as exc:
+            pytest.skip(f"Chromium browser not installed locally: {exc}")
+        try:
+            raw_md = 'Here is **bold** and `"quoted"` text:\n\n```python\nprint("hello")\n```'
+            req = urllib.request.Request(
+                f"{live_server}/api/channels/general/messages",
+                data=json.dumps(
+                    {
+                        "author_handle": "devin-bot",
+                        "author_display_name": "Devin Bot",
+                        "author_kind": "agent",
+                        "content": raw_md,
+                    }
+                ).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                assert resp.status == 201
+
+            context = browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+            page = context.new_page()
+            page.goto(live_server, wait_until="domcontentloaded")
+            page.locator("#sse-status", has_text="live").wait_for(timeout=10000)
+
+            card = page.locator("#messages-list .message-card", has_text="Here is bold")
+            card.wait_for(timeout=10000)
+            card.hover()
+
+            # Open message hamburger menu and copy raw markdown
+            card.locator(".msg-menu-trigger").click()
+            menu = card.locator(".msg-menu")
+            assert menu.is_visible()
+            menu.get_by_role("menuitem", name="Copy markdown").click()
+            assert not menu.is_visible()
+            card.locator(".msg-menu-trigger", has_text="Copied").wait_for(timeout=3000)
+            copied_md = page.evaluate("() => navigator.clipboard.readText()")
+            assert copied_md == raw_md
+
+            # Copy plain text
+            card.locator(".msg-menu-trigger").click()
+            menu.get_by_role("menuitem", name="Copy plain text").click()
+            card.locator(".msg-menu-trigger", has_text="Copied").wait_for(timeout=3000)
+            copied_text = page.evaluate("() => navigator.clipboard.readText()")
+            assert "Here is bold" in copied_text
+            assert "**bold**" not in copied_text
+        finally:
+            browser.close()
