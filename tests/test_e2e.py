@@ -199,7 +199,14 @@ def test_e2e_thread_drawer_scroll_stays_within_viewport(live_server: str):
             page.goto(live_server, wait_until="domcontentloaded")
             page.locator("#sse-status", has_text="live").wait_for(timeout=10000)
 
-            page.locator("#messages-list .message-card", has_text="Thread root for scroll containment test").locator(".reply-btn").click()
+            root_card = page.locator("#messages-list .message-card", has_text="Thread root for scroll containment test")
+            body_box = root_card.locator(".message-body").bounding_box()
+            reply_btn = root_card.locator(".reply-btn")
+            reply_box = reply_btn.bounding_box()
+            assert body_box is not None and reply_box is not None
+            assert reply_box["y"] >= body_box["y"] + body_box["height"] - 2
+
+            reply_btn.click()
             thread_scroll = page.locator("#thread-scroll")
             thread_scroll.wait_for(timeout=5000)
             page.locator("#thread-drawer .thread-replies", has_text="Thread reply #25").wait_for(timeout=5000)

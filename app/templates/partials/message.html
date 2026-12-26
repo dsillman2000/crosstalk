@@ -32,9 +32,6 @@
       <span class="edited-tag">(edited)</span>
       {% endif %}
       <div class="msg-actions">
-        {% if not in_thread %}
-          {% include "partials/reply_button.html" %}
-        {% endif %}
         <span class="msg-owner-actions" hidden>
           <button type="button"
                   class="btn-link"
@@ -130,6 +127,11 @@
 
     {% set msg_id = msg.id %}
     {% set reactions = msg.reactions | default([]) %}
-    {% include "partials/reactions.html" %}
+    <div class="message-footer">
+      {% if not in_thread %}
+        {% include "partials/reply_button.html" %}
+      {% endif %}
+      {% include "partials/reactions.html" %}
+    </div>
   </div>
 </article>
