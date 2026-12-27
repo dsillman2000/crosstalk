@@ -16,7 +16,7 @@ from typing import Any, Iterator
 from app import icons
 from app.render import extract_mentions, render_markdown
 
-DEFAULT_DB_PATH = Path(os.environ.get("CROSSTALK_DB", "crosstalk.db"))
+DEFAULT_DB_PATH = Path.home() / ".local" / "share" / "crosstalk" / "crosstalk.db"
 _UNSET = object()
 DEFAULT_EVENT_RETENTION_MAX = 10000
 DEFAULT_EVENT_RETENTION_DAYS = 7.0
@@ -101,7 +101,10 @@ def normalize_channel(raw: str) -> str:
 
 
 def get_db_path() -> Path:
-    return Path(os.environ.get("CROSSTALK_DB", str(DEFAULT_DB_PATH)))
+    raw = os.environ.get("CROSSTALK_DB")
+    if raw:
+        return Path(raw).expanduser()
+    return DEFAULT_DB_PATH
 
 
 @contextmanager

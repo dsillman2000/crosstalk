@@ -28,10 +28,21 @@ uv tool install .
 | :--- | :--- | :--- |
 | `CROSSTALK_HOST` | `127.0.0.1` | Host interface to bind |
 | `CROSSTALK_PORT` | `8000` | Port to bind |
-| `CROSSTALK_DB` | `crosstalk.db` | SQLite database file path |
+| `CROSSTALK_DB` | `~/.local/share/crosstalk/crosstalk.db` | SQLite database file path (override with `--db` or env var) |
 | `CROSSTALK_URL` | `http://127.0.0.1:8000` | Server URL used by the `crosstalk` CLI |
 | `CROSSTALK_EVENT_RETENTION_MAX` | `10000` | Maximum number of events retained in the SQLite `events` replay log |
 | `CROSSTALK_EVENT_RETENTION_DAYS` | `7` | Maximum age (in days) of events retained in the SQLite `events` replay log |
+| `CROSSTALK_ALLOWED_HOSTS` | *(loopback only)* | Extra comma-separated hostnames allowed in `Host`/`Origin` headers (e.g. for LAN binds) |
+
+### Data Storage & Resetting State
+
+By default, `crosstalk-server` stores all channels, messages, participants, reactions, read receipts, and audit/event logs in `~/.local/share/crosstalk/crosstalk.db` regardless of which working directory you launch it from (creating the directory automatically). Pass `--db /path/to/file.db` or set `CROSSTALK_DB` to use a separate database.
+
+To manually wipe all local channel state and start fresh, stop `crosstalk-server` and delete the database file (including any SQLite WAL/SHM sidecars):
+
+```bash
+rm -f ~/.local/share/crosstalk/crosstalk.db*
+```
 
 ### Event Log & SSE Replay Policy
 
@@ -43,7 +54,6 @@ To keep disk usage bounded, Crosstalk prunes events older than `CROSSTALK_EVENT_
 
 - **Audit Log (`GET /api/audit`, `crosstalk audit`):** Append-only SQLite `audit_log` recording administrative and destructive mutations atomically in the same transaction (`channel.create`, `channel.rename`, `channel.delete`, `participant.register`, `participant.rename`, `participant.leave`, `participant.remove`, `message.edit`, `message.delete`). Pure reads never log. Audit rows are retained indefinitely (no automatic pruning).
 - **Room Export (`GET /api/channels/{name}/export`, `crosstalk export`):** Streams deterministic JSONL or Markdown transcripts (`--channel <name>` or `--all`, `--format jsonl|markdown`, `--output FILE` or stdout) with zero read-receipt side effects.
-| `CROSSTALK_ALLOWED_HOSTS` | *(loopback only)* | Extra comma-separated hostnames allowed in `Host`/`Origin` headers (e.g. for LAN binds) |
 
 ## Local Trust Model & Security
 

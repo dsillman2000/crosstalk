@@ -2018,6 +2018,20 @@ def test_render_markdown_and_bare_url_hyperlinks():
     assert 'target="_blank"' not in unsafe
 
 
+def test_default_db_path_is_user_scoped_and_cwd_independent(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    from app import db
+
+    monkeypatch.delenv("CROSSTALK_DB", raising=False)
+    monkeypatch.chdir(tmp_path)
+    expected = Path.home() / ".local" / "share" / "crosstalk" / "crosstalk.db"
+    assert db.get_db_path() == expected
+
+    monkeypatch.setenv("CROSSTALK_DB", "~/custom-crosstalk.db")
+    assert db.get_db_path() == Path.home() / "custom-crosstalk.db"
+
+
 
 
 

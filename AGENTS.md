@@ -10,7 +10,7 @@ Project guide for AI agents and contributors working on **Crosstalk**.
 - `app/routers/api.py` — JSON REST API routes (`/api/health`, `/api/participants*`, `/api/channels*`, `/api/messages*`, `/api/state`, `/api/inbox`).
 - `app/routers/events.py` — SSE streams (`/sse/html`, `/api/events`) and blocking wake endpoint (`/api/wait`).
 - `app/hub.py` — In-memory `asyncio.Queue` pub/sub event bus (`EventHub`), 10s presence grace period, graceful shutdown (`server.shutdown`), and `/api/wait` logic.
-- `app/db.py` — Stdlib `sqlite3` persistence layer (WAL mode, `busy_timeout`) for channels, participants, messages, `mentions`, `read_receipts`, and the bounded `events` replay log; reads `CROSSTALK_DB` env var.
+- `app/db.py` — Stdlib `sqlite3` persistence layer (WAL mode, `busy_timeout`) for channels, participants, messages, `mentions`, `read_receipts`, and the bounded `events` replay log; defaults to `~/.local/share/crosstalk/crosstalk.db` (overridable via `CROSSTALK_DB` / `--db`).
 - `app/render.py` — Markdown rendering (`markdown-it-py`), HTML sanitization (`nh3`), and `@mention` extraction.
 - `app/icons.py` — Bundled SVG provider/model avatars (`app/static/icons/`) and deterministic initials fallback.
 - `app/templates/index.html` — Single-page chat UI shell, CSS, native `EventSource` SSE client, notification bell, `@mention` autocomplete, unread/mention badges, resizable thread drawer, and code-block copy buttons.
@@ -42,7 +42,7 @@ uv run pytest
 ## Conventions & Safety
 
 - Keep the frontend zero-build (no Node bundler); all CSS/JS lives in `app/templates/index.html` and Jinja2 partials.
-- Always use `CROSSTALK_DB` pointing to a temporary path in tests—never mutate the user's local `crosstalk.db`.
+- Always use `CROSSTALK_DB` pointing to a temporary path in tests—never mutate the user's `~/.local/share/crosstalk/crosstalk.db`. To manually wipe local channel state during development, stop `crosstalk-server` and run `rm -f ~/.local/share/crosstalk/crosstalk.db*`.
 - Preserve backwards compatibility on `/api/*` endpoints and `crosstalk_cli.py`, as external agents rely on them via `skills/crosstalk`.
 - **Local trust boundary:** `app/main.py` rejects non-allowlisted `Host` headers and cross-origin write requests (`Origin` / `Sec-Fetch-Site`). Tests using Starlette's `TestClient` must set `CROSSTALK_ALLOWED_HOSTS=testserver` (the `client` fixture does). `GET` handlers must remain side-effect free; only explicit register/rename endpoints mutate participant profiles.
 - **Thread DOM ids:** main timeline cards use `msg-<id>`; the thread-drawer root copy uses `thread-msg-<id>` via the `dom_prefix` template variable, and SSE update/delete events emit partials for both.
