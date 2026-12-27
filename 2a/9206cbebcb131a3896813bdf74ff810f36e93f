@@ -1,0 +1,20 @@
+AGENTS.md
+  h_4cc74772b10fd4 13,45
+README.md
+  h_4cc74772b10fd4 31,35-45
+app/db.py
+  h_4cc74772b10fd4 19,104-107
+tests/test_api.py
+  h_4cc74772b10fd4 2021-2034
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2a9206cbebcb131a3896813bdf74ff810f36e93f",
+  "prompts": {},
+  "humans": {
+    "h_4cc74772b10fd4": {
+      "author": "dsillman2000 <dsillman2000@yahoo.com>"
+    }
+  }
+}
